@@ -3,10 +3,12 @@
 ## Unreleased
 
 ### Experimental
-- **DLSS 5 neural rendering, opt-in and untested on hardware (`neural_rendering = on` / `LARP_NR=1`, RTX 50 only):**
-  - New `crates/larp-gpu/src/dlssnr.rs` evaluates NGX feature 18 on the finished SDR picture at the present, before frame generation, guided by the depth and motion vectors frame generation already copies at the upscaler dispatch.
+- **DLSS 5 neural rendering, opt-in (`neural_rendering = on` / `LARP_NR=1`, RTX 50 only; tried on an RTX 5080):**
+  - New `crates/larp-gpu/src/dlssnr.rs` evaluates NGX feature 18 on the finished picture at the present, before frame generation, guided by the depth and motion vectors frame generation already copies at the upscaler dispatch.
   - Needs NVIDIA's signed `nvngx_dlssnr.dll` supplied by the user in the `dlss` folder; it is not downloaded, unsigned or modified copies are refused, and no driver check is bypassed. Any NGX refusal is logged and turns the feature off for the run.
-  - Not applied to HDR10 output. `LARP_NR_INTENSITY` (0–1) scales the effect. Added to the F10 Picture menu and the launcher's Upscaling tab.
+  - Two compute passes of its own (`dlssnr/shader.hlsl`) feed the model and lay its answer back: HDR10 pictures are compressed into the SDR range the model expects and its change is carried back as a ratio, so highlights are not clipped or blown out (scRGB is not supported).
+  - **Neural Rendering resolution** (`neural_rendering_scale` = `100%` / `75%` / `50%`, `LARP_NR_SCALE`) runs the model on fewer pixels for less frame time; the picture keeps its own fine detail and takes the model's change.
+  - `LARP_NR_INTENSITY` (0–1) scales the effect. Added to the F10 Picture menu and the launcher's Upscaling tab.
 
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
 

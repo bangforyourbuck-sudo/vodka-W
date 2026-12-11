@@ -449,6 +449,7 @@ export const upscalingTabFields: string[] = [
   'dlssPreset',
   'ray_reconstruction',
   'neural_rendering',
+  'neural_rendering_scale',
   'dlssInt8',
   'upscaler_sharpening',
   'upscaler_sharpener',
@@ -490,7 +491,8 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  neural_rendering: 'Experimental. NVIDIA DLSS 5 neural rendering on the finished picture. GeForce RTX 50 only. Needs NVIDIA\'s signed nvngx_dlssnr.dll from a DLSS 5 game copied into the dlss runtime folder (it is not downloaded) and an upscaler enabled. Not applied to HDR10. Costs FPS and VRAM.',
+  neural_rendering: 'Experimental. NVIDIA DLSS 5 neural rendering on the finished picture, in SDR or HDR10. GeForce RTX 50 only. Needs NVIDIA\'s signed nvngx_dlssnr.dll from a DLSS 5 game copied into the dlss runtime folder (it is not downloaded) and an upscaler enabled. Costs FPS and VRAM.',
+  neural_rendering_scale: 'Resolution the DLSS 5 model works at. 75% and 50% cost less frame time; lighting carries over well, the finest skin and texture detail less so.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
@@ -547,6 +549,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   neural_rendering: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+  ],
+  neural_rendering_scale: [
+    { value: 'default', label: '100%', matches: ['default', '100%'] },
+    { value: '75%', label: '75%' },
+    { value: '50%', label: '50%' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },

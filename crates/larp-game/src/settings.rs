@@ -47,6 +47,9 @@ pub enum Target {
     /// DLSS 5 neural rendering on the finished picture
     /// (`larp_gpu::dlssnr`, experimental): 0 off, 1 on.
     NeuralRendering,
+    /// The size its model works at, each side as a part of the picture's
+    /// (`larp_gpu::dlssnr::ask_scale`): 1, 0.75 or 0.5.
+    NeuralRenderingScale,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -90,6 +93,7 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
+            Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
@@ -115,6 +119,7 @@ impl Target {
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::NeuralRendering
+            | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -483,11 +488,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
-        about: "Experimental. NVIDIA's DLSS 5 model relights the finished picture. GeForce RTX 50 only; needs NVIDIA's signed nvngx_dlssnr.dll (from a DLSS 5 game, not downloaded) in the dlss folder, and DLSS, FSR or XeSS upscaling. Not applied to HDR10. Costs frame time and VRAM.",
+        about: "Experimental. NVIDIA's DLSS 5 model relights the finished picture, SDR or HDR10. GeForce RTX 50 only; needs NVIDIA's signed nvngx_dlssnr.dll (from a DLSS 5 game, not downloaded) in the dlss folder, and DLSS, FSR or XeSS upscaling. Costs frame time and VRAM.",
         target: Target::NeuralRendering,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_NR"),
+    },
+    Setting {
+        key: "neural_rendering_scale",
+        page: Page::Picture,
+        label: "Neural Rendering resolution",
+        about: "The resolution the DLSS 5 model works at, as a part of the picture's. 75% gives it about half the pixels and 50% a quarter, for less frame time; the picture keeps its own fine detail and takes the model's change, so lighting carries over better than the finest skin and texture detail.",
+        target: Target::NeuralRenderingScale,
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
+        when: When::Now,
+        env: Some("LARP_NR_SCALE"),
     },
     Setting {
         key: "frame_generation",

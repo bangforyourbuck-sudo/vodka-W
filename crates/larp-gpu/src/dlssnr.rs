@@ -6,10 +6,10 @@
 //! public headers only name as reserved (`NVSDK_NGX_Feature_Reserved18`),
 //! driven with the parameter names the open-source community integrations
 //! found its model to read (OptiScaler's DLSS-NR forks, GPL-3.0: the names
-//! are the model's own; nothing of those projects is copied). Nothing here
-//! was run on a card by its author: every refusal is logged with NGX's
-//! result and ends neural rendering for the run, leaving the picture as the
-//! title made it.
+//! are the model's own; nothing of those projects is copied). It was tried
+//! on one card (a GeForce RTX 5080, SDR, the model at full size): every
+//! refusal is logged with NGX's result and ends neural rendering for the
+//! run, leaving the picture as the title made it.
 //!
 //! The model is NVIDIA's `nvngx_dlssnr.dll`, which the layer neither ships
 //! nor downloads: it is looked for in NGX's model folder (`LARP_DLSS_PATH`)
@@ -20,40 +20,46 @@
 //! the driver's answer: at the time of writing, GeForce RTX 50 cards only.
 //!
 //! It runs at the title's present ([`present`], from `Host::present`), on
-//! the picture the title hands to the display: tone-mapped, as the model
-//! wants its colour, and before frame generation reads it, so generated
-//! frames are made from the picture it gives. Its guides are the frame's
-//! depth and motion vectors, the copies frame generation gathers at the
-//! title's upscaler dispatch ([`crate::dlssfg::peek_for_nr`]); a present
-//! without them (a menu, a film) is shown as it is. The picture is copied
-//! into a texture of ours, evaluated into a second, and that one copied
-//! back over the title's picture, all on a list of ours that runs behind
-//! the title's lists and before the present's own: nothing after it knows
-//! the picture was changed.
+//! the picture the title hands to the display, before frame generation
+//! reads it, so generated frames are made from the picture it gives. Its
+//! guides are the frame's depth and motion vectors, the copies frame
+//! generation gathers at the title's upscaler dispatch
+//! ([`crate::dlssfg::peek_for_nr`]); a present without them (a menu, a
+//! film) is shown as it is. All on a list of ours that runs behind the
+//! title's lists and before the present's own (`dlssnr/shader.hlsl` does
+//! the colour work):
 //!
-//! Not done: an HDR10 picture (the model's colour contract for one is not
-//! known; shown as it is), the model's interface and mask inputs (planes
-//! the title lays over its picture stay out of it; an interface drawn into
-//! the picture goes through the model).
+//! - a pass of ours makes the "proxy" the model is shown: the picture as
+//!   8-bit, display-encoded colour at the model's working size ([`scale`]:
+//!   the whole size, or three quarters or half of each side, which leaves
+//!   the model about a half or a quarter of the pixels). An HDR10 picture is
+//!   brought to linear light relative to the paper white and pressed into
+//!   the proxy's range by one hue-keeping scalar;
+//! - the model is evaluated on the proxy;
+//! - a second pass lays the model's answer on the picture at its own size
+//!   and in its own encoding, into a texture of ours that is copied back
+//!   over the title's picture: nothing after it knows the picture was
+//!   changed. Where the picture is what the model was shown (SDR, the
+//!   model at full size) the picture becomes the model's answer; where it
+//!   is finer or brighter than that (the model worked smaller, or an HDR
+//!   highlight was pressed into the proxy), the model's change is laid on
+//!   as a ratio of each channel's light, so the picture keeps its own
+//!   detail and highlights.
+//!
+//! Not done: the model's interface and mask inputs (planes the title lays
+//! over its picture stay out of it; an interface drawn into the picture
+//! goes through the model). A floating-point HDR picture (scRGB) is shown
+//! as it is; the title presents HDR10.
 
 use std::any::Any;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -66,16 +72,28 @@ const NGX_FEATURE_NEURAL_RENDERING: i32 = 18;
 /// The model, NVIDIA's own file.
 const RUNTIME: &str = "nvngx_dlssnr.dll";
 
-/// The state our colour copy is in between lists: read by the model.
-const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-/// The state the model's output is in between lists: written by the model.
+/// The state the proxy is in between lists: read by the model.
+const PROXY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+/// The state the model's answer and the resolved picture are in between
+/// lists: written by the model and by our resolve.
 const OUTPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+/// The proxy's and the model's format: the one the model was seen to take.
+const PROXY_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+/// HDR10: the most a pixel's light is raised by the model's change (a
+/// highlight in a part the model brightened as a whole, at a working size
+/// below the picture's).
+const MAX_RATIO: f32 = 2.0;
 
 /// Evaluations NGX refuses in a row before neural rendering is given up.
 const GIVE_UP_AFTER: u32 = 8;
 
 /// Override from the settings: 0 = unset (the environment's), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// The working scale asked by the settings, as an `f32`'s bits; 0 for
+/// none (the environment's, `LARP_NR_SCALE`; else the whole size).
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0);
 /// Why neural rendering is off for the rest of the run, once it is.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
 
@@ -125,6 +143,67 @@ pub fn asked() -> bool {
             })
         }
     }
+}
+
+/// The model's working scale, each side as a part of the picture's: one
+/// of the scales it is offered ([`SCALES`]), the nearest to what is asked.
+pub fn ask_scale(scale: Option<f64>) {
+    let bits = scale
+        .filter(|v| v.is_finite())
+        .map_or(0, |v| nearest_scale(v as f32).to_bits());
+    ASKED_SCALE.store(bits, Relaxed);
+}
+
+/// The scales offered: the whole size, three quarters, a half.
+pub const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
+
+fn nearest_scale(v: f32) -> f32 {
+    let mut best = SCALES[0];
+    for s in SCALES {
+        if (s - v).abs() < (best - v).abs() {
+            best = s;
+        }
+    }
+    best
+}
+
+/// The model's working scale now.
+pub fn scale() -> f32 {
+    match ASKED_SCALE.load(Relaxed) {
+        0 => {
+            static ENV: OnceLock<f32> = OnceLock::new();
+            *ENV.get_or_init(|| {
+                std::env::var("LARP_NR_SCALE")
+                    .ok()
+                    .and_then(|v| parse_scale(&v))
+                    .unwrap_or(1.0)
+            })
+        }
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// A scale as text: a part (`0.5`), a percentage (`50%`) or `full`.
+fn parse_scale(text: &str) -> Option<f32> {
+    let t = text.trim().to_ascii_lowercase();
+    let v = match t.as_str() {
+        "full" | "native" => 1.0,
+        t => match t.strip_suffix('%') {
+            Some(pct) => pct.trim().parse::<f32>().ok()? / 100.0,
+            None => t.parse::<f32>().ok()?,
+        },
+    };
+    (v.is_finite() && v > 0.0).then(|| nearest_scale(v))
+}
+
+/// The model's working size for a picture of `size` at `scale`: even, and
+/// at least 64 pixels a side (the picture's own size at a scale of 1).
+fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
+    if scale >= 1.0 {
+        return size;
+    }
+    let side = |v: u32| (((v as f32 * scale).round() as u32) & !1).clamp(64.min(v), v);
+    [side(size[0]), side(size[1])]
 }
 
 /// What the model is told to do with the picture. The names and the
@@ -234,16 +313,25 @@ pub fn status() -> String {
     let evaluated = EVALUATED.load(Relaxed);
     if evaluated > 0 {
         format!(
-            "Experimental. Active ({evaluated} frames; since then {} shown as they were, {} refused).",
+            "Experimental. Active, model at {}{} ({evaluated} frames; since then {} shown as they were, {} \
+             refused).",
+            scale_name(scale()),
+            if crate::hdr::hdr_active() {
+                ", HDR10"
+            } else {
+                ""
+            },
             NO_INPUTS.load(Relaxed) + NOT_THIS_PICTURE.load(Relaxed),
             FAILED.load(Relaxed)
         )
-    } else if crate::hdr::hdr_active() {
-        "Experimental. Waiting: not applied to an HDR10 picture.".to_owned()
     } else {
         "Experimental. On (waiting for a frame with depth and motion vectors; needs DLSS, FSR or XeSS upscaling)."
             .to_owned()
     }
+}
+
+fn scale_name(scale: f32) -> String {
+    format!("{:.0}% resolution", scale.min(1.0) * 100.0)
 }
 
 /// Ends neural rendering for the run, saying why once.
@@ -253,13 +341,67 @@ fn give_up(why: String) {
     }
 }
 
-/// Whether a picture the swap chain shows in `format` is one the model is
-/// given: 8 or 10 bits a channel, display-encoded, not HDR10.
-fn picture_fits(format: DXGI_FORMAT, hdr: bool) -> bool {
-    !hdr && matches!(
-        format,
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM
-    )
+/// How our passes read and write the title's picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Picture {
+    /// HDR10: PQ over BT.2020.
+    hdr: bool,
+    /// The format our passes view the picture in.
+    view: DXGI_FORMAT,
+    /// That view decodes sRGB itself.
+    srgb_view: bool,
+    /// The resolved picture's format: the view's without sRGB (an
+    /// unordered access view cannot be sRGB), and one a copy takes to the
+    /// picture.
+    store: DXGI_FORMAT,
+}
+
+/// The picture's resource format as our passes take it, where they can:
+/// 8 or 10 bits a channel, and HDR10 (`hdr`, the swap chain's colour
+/// space) only in 10 bits.
+fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
+    let (view, srgb_view) = match resource.0 {
+        27 | 28 => (28, false),
+        29 => (29, true),
+        87 | 90 => (87, false),
+        91 => (91, true),
+        23 | 24 => (24, false),
+        _ => return None,
+    };
+    if hdr && view != 24 {
+        return None;
+    }
+    let store = match view {
+        29 => 28,
+        91 => 87,
+        v => v,
+    };
+    Some(Picture {
+        hdr,
+        view: DXGI_FORMAT(view),
+        srgb_view,
+        store: DXGI_FORMAT(store),
+    })
+}
+
+/// Whether shaders on the host can read `format` and write it through a
+/// typed unordered access view.
+fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    asked.is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
 /// A motion vector scale as the upscalers take it: 0 says none, which is 1.
@@ -321,11 +463,260 @@ impl Drop for Feature {
     }
 }
 
-/// Our two textures: the title's picture as the model reads it, and what
-/// the model writes.
+/// Our three textures: the proxy the model is shown and what it gives,
+/// at its working size, and the resolved picture at the picture's.
 struct Textures {
-    input: ID3D12Resource,
-    output: ID3D12Resource,
+    proxy: ID3D12Resource,
+    model: ID3D12Resource,
+    resolved: ID3D12Resource,
+}
+
+/// What the textures and the feature are made for: made again when any of
+/// it changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Made {
+    size: [u32; 2],
+    work: [u32; 2],
+    picture: Picture,
+}
+
+/// Our compute passes (`dlssnr/shader.hlsl`): the root signature, the
+/// pipeline and a ring of descriptors.
+#[derive(Clone)]
+struct Pass {
+    device: ID3D12Device,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+}
+
+const SHADER: &str = include_str!("dlssnr/shader.hlsl");
+
+/// The shader's constants, as its `Params`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Constants {
+    mode: u32,
+    hdr: u32,
+    src_srgb: u32,
+    same_size: u32,
+    src: [u32; 2],
+    work: [u32; 2],
+    white: f32,
+    max_ratio: f32,
+    pad: [f32; 2],
+}
+
+const CONSTANT_WORDS: u32 = (size_of::<Constants>() / 4) as u32;
+const _: () = assert!(CONSTANT_WORDS == 12);
+
+/// Descriptors a frame takes: three views read and one written, for each
+/// of the two passes.
+const VIEWS_PER_FRAME: u32 = 8;
+/// Frames whose descriptors are kept before they are written again: more
+/// than lists of ours are ever in flight.
+const VIEW_RING: u32 = 16;
+
+impl Pass {
+    fn new(device: &ID3D12Device) -> Result<Pass, String> {
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 3,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 3,
+            },
+        ];
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: CONSTANT_WORDS,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let code = crate::host::compile(
+            SHADER,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .map_err(|e| format!("its shader did not compile ({e})"))?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: the descriptions point at live parameters, ranges, sampler
+        // and code; the blob's bytes are used before it is dropped.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .map_err(|e| format!("its root signature was refused ({e})"))?;
+            let blob = blob.ok_or("no root signature blob")?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = device
+                .CreateRootSignature(0, bytes)
+                .map_err(|e| format!("its root signature was not made ({e})"))?;
+            let pipeline: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .map_err(|e| format!("its pipeline was not made ({e})"))?;
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: VIEWS_PER_FRAME * VIEW_RING,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| format!("its descriptor heap was not made ({e})"))?;
+            Ok(Pass {
+                device: device.clone(),
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                root,
+                pipeline,
+                views,
+            })
+        }
+    }
+
+    /// Records one dispatch over `groups_of` pixels into `list`: `read` as
+    /// t0 to t2 (none: a null view), `target` as u0, with `constants`.
+    /// Descriptors from `slot` on are written: no list still to run may
+    /// use them.
+    ///
+    /// # Safety
+    /// An open list of ours; the resources live and in the states the
+    /// views ask for until the list has run.
+    unsafe fn dispatch(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        slot: u32,
+        read: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 3],
+        target: (&ID3D12Resource, DXGI_FORMAT),
+        constants: &Constants,
+        groups_of: [u32; 2],
+    ) {
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + ((slot + at) * self.step) as usize,
+        };
+        let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: the caller's.
+        unsafe {
+            for (at, view) in read.iter().enumerate() {
+                let at = cpu(at as u32);
+                match view {
+                    Some((resource, format)) => {
+                        self.device
+                            .CreateShaderResourceView(*resource, Some(&srv(*format)), at)
+                    }
+                    None => self.device.CreateShaderResourceView(
+                        None::<&ID3D12Resource>,
+                        Some(&srv(PROXY_FORMAT)),
+                        at,
+                    ),
+                }
+                crate::shows::wrote(
+                    at,
+                    view.map(|(r, _)| r),
+                    "as a view of neural rendering's passes",
+                );
+            }
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: target.1,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV {
+                        MipSlice: 0,
+                        PlaneSlice: 0,
+                    },
+                },
+            };
+            self.device.CreateUnorderedAccessView(
+                target.0,
+                None::<&ID3D12Resource>,
+                Some(&uav),
+                cpu(3),
+            );
+            crate::shows::wrote(
+                cpu(3),
+                Some(target.0),
+                "as the target of neural rendering's passes",
+            );
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pipeline);
+            list.SetComputeRoot32BitConstants(0, CONSTANT_WORDS, (&raw const *constants).cast(), 0);
+            list.SetComputeRootDescriptorTable(
+                1,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: self.gpu + u64::from(slot * self.step),
+                },
+            );
+            list.Dispatch(groups_of[0].div_ceil(8), groups_of[1].div_ceil(8), 1);
+        }
+    }
 }
 
 /// A list of ours and its allocator, and our fence's value behind its last run.
@@ -341,9 +732,10 @@ struct State {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    /// The picture's width, height and format the textures and the feature
-    /// are made for.
-    made_for: Option<(u32, u32, i32)>,
+    /// What the textures and the feature are made for.
+    made_for: Option<Made>,
+    /// Our passes, made at the first frame.
+    pass: Option<Pass>,
     textures: Option<Textures>,
     feature: Option<Feature>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -374,6 +766,7 @@ impl State {
             sent: 0,
             lists: Vec::new(),
             made_for: None,
+            pass: None,
             textures: None,
             feature: None,
             retiring: Vec::new(),
@@ -402,7 +795,7 @@ impl State {
             self.retire(Box::new(feature));
         }
         if let Some(textures) = self.textures.take() {
-            self.retire(Box::new((textures.input, textures.output)));
+            self.retire(Box::new(textures));
         }
         self.made_for = None;
         self.gap = true;
@@ -589,10 +982,10 @@ fn set_evaluation(map: &Map, frame: &Frame, tuning: &Tuning) {
         size,
         reset,
     } = frame;
-    map.set_resource(c"DLSSNR.Color", textures.input.as_raw());
+    map.set_resource(c"DLSSNR.Color", textures.proxy.as_raw());
     map.set_resource(c"DLSSNR.Depth", inputs.depth.as_raw());
     map.set_resource(c"DLSSNR.MVec", inputs.vectors.as_raw());
-    map.set_resource(c"DLSSNR.Output", textures.output.as_raw());
+    map.set_resource(c"DLSSNR.Output", textures.model.as_raw());
     map.set_u32(c"DLSSNR.Enabled", 1);
     map.set_u32(c"DLSSNR.Width", size[0]);
     map.set_u32(c"DLSSNR.Height", size[1]);
@@ -701,44 +1094,53 @@ pub(crate) fn present(
     s.last_serial = inputs.serial;
     // SAFETY: a live resource.
     let desc = unsafe { shown.texture.GetDesc() };
-    if !picture_fits(format, crate::hdr::hdr_active())
-        || desc.MipLevels != 1
-        || desc.DepthOrArraySize != 1
-        || desc.SampleDesc.Count != 1
-    {
+    let hdr = crate::hdr::hdr_active();
+    let kind = picture(desc.Format, hdr).filter(|p| usable(&host.device, p.store));
+    let Some(kind) = kind.filter(|_| {
+        desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+    }) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
-                format = format.0,
-                hdr = crate::hdr::hdr_active(),
+                format = desc.Format.0,
+                hdr,
                 mips = desc.MipLevels,
                 samples = desc.SampleDesc.Count,
-                "DLSS neural rendering: not applied to a picture of this kind (HDR10, or not one plain 8- or 10-bit \
-                 image); such frames are shown as they are (said once; counted)"
+                "DLSS neural rendering: not applied to a picture of this kind (not one plain 8- or 10-bit \
+                 image, or HDR other than HDR10); such frames are shown as they are (said once; counted)"
             );
         }
         return aside(s, &NOT_THIS_PICTURE);
+    };
+    if s.pass.is_none() {
+        match Pass::new(&host.device) {
+            Ok(pass) => s.pass = Some(pass),
+            Err(why) => return give_up(why),
+        }
     }
     let tuning = Tuning::get();
-    let key = (size[0], size[1], format.0);
-    if s.made_for != Some(key) {
-        // Another picture: the feature and the textures are made again.
+    let work = work_size(size, scale());
+    let made = Made {
+        size,
+        work,
+        picture: kind,
+    };
+    if s.made_for != Some(made) {
+        // Another picture or working size: the feature and the textures
+        // are made again.
         s.retire_made();
-        let made =
-            texture(host, size, format, D3D12_RESOURCE_FLAG_NONE, INPUT_REST).and_then(|input| {
-                texture(
-                    host,
-                    size,
-                    format,
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    OUTPUT_REST,
-                )
-                .map(|output| Textures { input, output })
-            });
-        match made {
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let textures = (|| {
+            Ok::<_, String>(Textures {
+                proxy: texture(host, work, PROXY_FORMAT, uav, PROXY_REST)?,
+                model: texture(host, work, PROXY_FORMAT, uav, OUTPUT_REST)?,
+                resolved: texture(host, size, kind.store, uav, OUTPUT_REST)?,
+            })
+        })();
+        match textures {
             Ok(textures) => {
                 s.textures = Some(textures);
-                s.made_for = Some(key);
+                s.made_for = Some(made);
             }
             Err(why) => return give_up(why),
         }
@@ -746,7 +1148,7 @@ pub(crate) fn present(
     if s.feature.is_none() {
         // Made on a list of its own: it is evaluated only once that list
         // has run, so this frame is shown as it is.
-        let map = match creation_map(ngx, size, &tuning) {
+        let map = match creation_map(ngx, work, &tuning) {
             Ok(map) => map,
             Err(why) => return give_up(why),
         };
@@ -788,6 +1190,8 @@ pub(crate) fn present(
         FEATURES.fetch_add(1, Relaxed);
         tracing::info!(
             picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+            model = format_args!("{}x{}", work[0], work[1]),
+            hdr10 = kind.hdr,
             ?tuning,
             "DLSS neural rendering: feature made (experimental; evaluated from the next frame with depth and motion \
              vectors on)"
@@ -797,6 +1201,12 @@ pub(crate) fn present(
         return;
     }
     let finished = s.reap();
+    let next = s.sent + 1;
+    if next > u64::from(VIEW_RING) && finished < next - u64::from(VIEW_RING) {
+        // This frame's views take the slot of the list sent `VIEW_RING`
+        // lists before it, which has not run yet.
+        return aside(s, &NO_INPUTS);
+    }
     let (Some(feature), Some(textures)) = (s.feature.as_ref(), s.textures.as_ref()) else {
         return;
     };
@@ -807,8 +1217,12 @@ pub(crate) fn present(
     }
     // (Shares of our own: the list names them, and `s` runs it.)
     let textures = Textures {
-        input: textures.input.clone(),
-        output: textures.output.clone(),
+        proxy: textures.proxy.clone(),
+        model: textures.model.clone(),
+        resolved: textures.resolved.clone(),
+    };
+    let Some(pass) = s.pass.clone() else {
+        return;
     };
     let (handle, map) = (
         feature.handle as *const c_void,
@@ -820,30 +1234,50 @@ pub(crate) fn present(
     let frame = Frame {
         textures: &textures,
         inputs: &inputs,
-        size,
+        size: work,
         reset: inputs.reset || feature.fresh || s.gap,
     };
-    let (input, output) = (&textures.input, &textures.output);
+    let constants = Constants {
+        mode: 0,
+        hdr: u32::from(kind.hdr),
+        src_srgb: u32::from(kind.srgb_view),
+        same_size: u32::from(work == size),
+        src: size,
+        work,
+        white: crate::hdr::paper_white(),
+        max_ratio: MAX_RATIO,
+        pad: [0.0; 2],
+    };
+    // Each frame's descriptors in a slot of the ring of its own.
+    let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;
+    let (proxy, model, resolved) = (&textures.proxy, &textures.model, &textures.resolved);
+    let picture_view = Some((&shown.texture, kind.view));
     let mut result = None;
     let ran = s.run(host, |list| {
+        let (read, unread) =
+            crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
         // SAFETY: an open list of ours; the title's picture, bracketed to
-        // where a copy reads it and back; our copy of it, left at rest.
+        // where a shader reads it; our textures, at rest before and after.
         unsafe {
-            let (read, unread) =
-                crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(
-                input,
-                INPUT_REST,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                proxy,
+                PROXY_REST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
-            list.CopyResource(input, &shown.texture);
+            pass.dispatch(
+                list,
+                slot,
+                [picture_view, None, None],
+                (proxy, PROXY_FORMAT),
+                &constants,
+                work,
+            );
             list.ResourceBarrier(&[transition(
-                input,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                INPUT_REST,
+                proxy,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                PROXY_REST,
             )]);
-            crate::barriers::record_textures(list, &unread);
         }
         let evaluated = {
             let _held = crate::dlss::lock();
@@ -854,27 +1288,46 @@ pub(crate) fn present(
             unsafe { (ngx.evaluate)(list.as_raw(), handle, map.params, std::ptr::null()) }
         };
         result = Some(evaluated);
-        if !succeeded(evaluated) {
-            return;
-        }
-        // SAFETY: as above; the model's output, and the title's picture
-        // bracketed to where a copy writes it and back.
+        let ok = succeeded(evaluated);
+        // SAFETY: as above. NGX's evaluation set state of its own on the
+        // list: the dispatch sets everything it uses again.
         unsafe {
-            list.ResourceBarrier(&[transition(
-                output,
-                OUTPUT_REST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            let (write, unwrite) =
-                crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_DEST);
-            crate::barriers::record_textures(list, &write);
-            list.CopyResource(&shown.texture, output);
-            crate::barriers::record_textures(list, &unwrite);
-            list.ResourceBarrier(&[transition(
-                output,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                OUTPUT_REST,
-            )]);
+            if ok {
+                let read_back = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                list.ResourceBarrier(&[transition(model, OUTPUT_REST, read_back)]);
+                pass.dispatch(
+                    list,
+                    slot + 4,
+                    [
+                        picture_view,
+                        Some((proxy, PROXY_FORMAT)),
+                        Some((model, PROXY_FORMAT)),
+                    ],
+                    (resolved, kind.store),
+                    &Constants {
+                        mode: 1,
+                        ..constants
+                    },
+                    size,
+                );
+                list.ResourceBarrier(&[
+                    transition(model, read_back, OUTPUT_REST),
+                    transition(resolved, OUTPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+            }
+            crate::barriers::record_textures(list, &unread);
+            if ok {
+                let (write, unwrite) =
+                    crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_DEST);
+                crate::barriers::record_textures(list, &write);
+                list.CopyResource(&shown.texture, resolved);
+                crate::barriers::record_textures(list, &unwrite);
+                list.ResourceBarrier(&[transition(
+                    resolved,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    OUTPUT_REST,
+                )]);
+            }
         }
     });
     match result {
@@ -915,13 +1368,12 @@ pub(crate) fn present(
             }
         }
     }
-    // Until that list has run: the frame's guides and our two textures.
+    // Until that list has run: the frame's guides and our textures.
     s.retire(Box::new((
         inputs.hold,
         inputs.depth,
         inputs.vectors,
-        textures.input,
-        textures.output,
+        textures,
     )));
 }
 
@@ -972,20 +1424,113 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_sdr_pictures_are_given_to_the_model() {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    fn pictures_are_taken_in_8_or_10_bits_and_hdr10_in_10() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
         for format in [
             DXGI_FORMAT_R8G8B8A8_UNORM,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_R10G10B10A2_UNORM,
         ] {
-            assert!(picture_fits(format, false));
-            assert!(
-                !picture_fits(format, true),
-                "an HDR10 picture is shown as it is"
+            let kind = picture(format, false).expect("an SDR picture");
+            assert_eq!(
+                (kind.view, kind.store, kind.srgb_view, kind.hdr),
+                (format, format, false, false)
             );
         }
-        assert!(!picture_fits(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
+        // An sRGB view decodes itself; what is written back is the same
+        // bytes in the plain format, which a copy takes to the picture.
+        let kind = picture(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false).unwrap();
+        assert_eq!(
+            (kind.view, kind.store, kind.srgb_view),
+            (
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                true
+            )
+        );
+        let kind = picture(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, false).unwrap();
+        assert_eq!(kind.store, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(
+            picture(DXGI_FORMAT_R8G8B8A8_TYPELESS, false).unwrap().view,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        // HDR10 is PQ in 10 bits; an 8-bit picture in an HDR10 swap chain
+        // is not one the passes know how to read.
+        let kind = picture(DXGI_FORMAT_R10G10B10A2_TYPELESS, true).expect("an HDR10 picture");
+        assert_eq!((kind.view, kind.hdr), (DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert_eq!(picture(DXGI_FORMAT_R8G8B8A8_UNORM, true), None);
+        assert_eq!(picture(DXGI_FORMAT_R16G16B16A16_FLOAT, false), None);
+        assert_eq!(
+            picture(DXGI_FORMAT_R16G16B16A16_FLOAT, true),
+            None,
+            "scRGB is shown as it is"
+        );
+    }
+
+    #[test]
+    fn the_working_size_is_even_and_never_tiny() {
+        assert_eq!(work_size([3840, 2160], 1.0), [3840, 2160]);
+        assert_eq!(work_size([3840, 2160], 0.75), [2880, 1620]);
+        assert_eq!(work_size([3840, 2160], 0.5), [1920, 1080]);
+        assert_eq!(work_size([2560, 1440], 0.75), [1920, 1080]);
+        assert_eq!(work_size([1366, 768], 0.75), [1024, 576]);
+        assert_eq!(
+            work_size([1365, 767], 1.0),
+            [1365, 767],
+            "the whole size as it is"
+        );
+        assert_eq!(work_size([1365, 767], 0.5), [682, 384]);
+        assert_eq!(
+            work_size([100, 40], 0.5),
+            [64, 40],
+            "64 a side, or the picture's own if smaller"
+        );
+    }
+
+    #[test]
+    fn scales_are_read_as_parts_percentages_or_full_and_snap_to_those_offered() {
+        assert_eq!(parse_scale("full"), Some(1.0));
+        assert_eq!(parse_scale(" Native "), Some(1.0));
+        assert_eq!(parse_scale("50%"), Some(0.5));
+        assert_eq!(parse_scale("75 %"), Some(0.75));
+        assert_eq!(parse_scale("0.75"), Some(0.75));
+        assert_eq!(parse_scale("0.6"), Some(0.5));
+        assert_eq!(parse_scale("0.7"), Some(0.75));
+        assert_eq!(parse_scale("2"), Some(1.0));
+        assert_eq!(parse_scale("0.1"), Some(0.5));
+        assert_eq!(parse_scale("0"), None);
+        assert_eq!(parse_scale("-1"), None);
+        assert_eq!(parse_scale("half"), None);
+        assert_eq!(parse_scale("NaN"), None);
+        ask_scale(Some(0.5));
+        assert_eq!(scale(), 0.5);
+        ask_scale(Some(0.8));
+        assert_eq!(scale(), 0.75);
+        ask_scale(Some(f64::NAN));
+        ask_scale(None);
+    }
+
+    #[test]
+    fn the_status_names_the_model_resolution() {
+        assert_eq!(scale_name(1.0), "100% resolution");
+        assert_eq!(scale_name(0.75), "75% resolution");
+        assert_eq!(scale_name(0.5), "50% resolution");
+    }
+
+    #[test]
+    fn the_passes_compile() {
+        let code = crate::host::compile(
+            SHADER,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .unwrap_or_else(|e| panic!("neural rendering's shader failed to compile: {e}"));
+        assert!(code.len() > 64, "bytecode unexpectedly tiny");
     }
 
     #[test]
