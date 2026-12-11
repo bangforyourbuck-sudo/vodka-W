@@ -1620,8 +1620,8 @@ mod tests {
     #[test]
     fn a_valid_signature_counts_only_with_the_signers_certificate() {
         // Files with an embedded signature of Microsoft's on most Windows
-        // machines (GitHub's runners included); with none of them here,
-        // there is nothing to try.
+        // machines. GitHub's runners have them, so there the test must run;
+        // elsewhere, with none of them, there is nothing to try.
         let candidates = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -1632,6 +1632,10 @@ mod tests {
             .map(std::path::Path::new)
             .find(|file| crate::streamline::verify_signature(file).is_ok())
         else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "none of {candidates:?} is validly signed here"
+            );
             return;
         };
         assert_eq!(
@@ -1640,5 +1644,13 @@ mod tests {
         );
         let refused = crate::streamline::verify_signed_by(file, SIGNER).unwrap_err();
         assert!(refused.contains("not NVIDIA Corporation"), "{refused}");
+    }
+
+    #[test]
+    fn an_unsigned_copy_is_refused() {
+        // Programs cargo builds, this test included, carry no signature.
+        let unsigned = std::env::current_exe().unwrap();
+        let refused = crate::streamline::verify_signed_by(&unsigned, SIGNER).unwrap_err();
+        assert!(refused.contains("is not validly signed"), "{refused}");
     }
 }
