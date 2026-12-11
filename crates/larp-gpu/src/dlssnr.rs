@@ -234,7 +234,7 @@ pub fn status() -> String {
     let evaluated = EVALUATED.load(Relaxed);
     if evaluated > 0 {
         format!(
-            "Experimental. Active ({evaluated} frames; {} shown as they were, {} refused).",
+            "Experimental. Active ({evaluated} frames; since then {} shown as they were, {} refused).",
             NO_INPUTS.load(Relaxed) + NOT_THIS_PICTURE.load(Relaxed),
             FAILED.load(Relaxed)
         )
@@ -688,7 +688,11 @@ pub(crate) fn present(
     };
     s.reap();
     let aside = |s: &mut State, counter: &AtomicU64| {
-        counter.fetch_add(1, Relaxed);
+        // Counted from the first frame evaluated: the loading screens and
+        // menus before it have no guides, and would swamp the count.
+        if EVALUATED.load(Relaxed) > 0 {
+            counter.fetch_add(1, Relaxed);
+        }
         s.gap = true;
     };
     let Some(inputs) = inputs.filter(|i| i.serial != s.last_serial) else {
