@@ -2957,6 +2957,32 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the runtime device reported native 16-bit shader operations (larp #3600).
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host device runs native 16-bit shader operations.
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_FP16_FULL=1` on a device with native 16-bit shader operations: unmodified
+/// f16 adds, subtractions and products (scalar and packed) run as native DXIL `half`
+/// (larp #3600). Off by default.
+pub fn native_fp16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_FP16.get() {
+        return enabled;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
+        && *ASKED.get_or_init(|| std::env::var("LARP_FP16_FULL").is_ok_and(|v| v.trim() == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
@@ -5962,6 +5988,25 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        let [a, b] = [a, b].map(|bits| {
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
+            self.s.m.cast(c, Cast::Bitcast, bits, half)
+        });
+        let result = match op {
+            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            _ => unreachable!("a native half binary operation"),
+        };
+        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -12634,6 +12679,20 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // The f32 FMad path rounds twice. Keep that rounding for f16
+        // multiply-adds, where a native half FMad can cross a tie the other way.
+        if native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && v.omod == 0
+            && !v.clamp
+            && v.abs == 0
+            && v.neg == 0
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let result = self.native_half_bin(&name[2..], a, b);
+            return self.write_half(inst, result, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12927,11 +12986,17 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native = native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && !v.clamp
+            && v.neg == 0
+            && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16");
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if float && !native {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -12945,7 +13010,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native {
+                self.native_half_bin(op, xs[0], xs[1])
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -16803,6 +16870,26 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    /// larp #3600: with native FP16 on, an f16 add is a DXIL `half` add and the container
+    /// declares native low precision (SFI0 bit 18); off, it does not.
+    #[test]
+    fn native_fp16_add_declares_low_precision() {
+        fn feature_enabled(dxil: &[u8]) -> bool {
+            let container = crate::dxbc::Container::parse(dxil).unwrap();
+            let features = container.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
+            u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4_0000 != 0
+        }
+        // v_cvt_f16_f32 v6, v5; v_add_f16 v0, v6, v6
+        let body = [vop1(0x00a, 6, 261), vop2(0x32, 0, 6, 262)];
+        let old = super::TEST_NATIVE_FP16.replace(Some(false));
+        let software = emit_image_load_cs(&body);
+        super::TEST_NATIVE_FP16.set(Some(true));
+        let hardware = emit_image_load_cs(&body);
+        super::TEST_NATIVE_FP16.set(old);
+        assert!(!feature_enabled(&software));
+        assert!(feature_enabled(&hardware));
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
