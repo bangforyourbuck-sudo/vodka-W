@@ -30,7 +30,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import { LAUNCHER_LANGUAGES, loadLanguage, t } from './i18n'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -3978,12 +3978,13 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (target.dataset.launcherLanguage) {
-      const nextLang = setLanguage(target.value) as Language
-      config.language = nextLang
-      syncShellTranslations()
-      renderPane()
-      updateChrome()
-      void saveConfig(t('Launcher Language')).catch(() => undefined)
+      void loadLanguage(target.value).then(nextLang => {
+        config.language = nextLang
+        syncShellTranslations()
+        renderPane()
+        updateChrome()
+        void saveConfig(t('Launcher Language')).catch(() => undefined)
+      })
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.setting) {
@@ -4434,7 +4435,7 @@ async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
-  setLanguage(config.language)
+  await loadLanguage(config.language)
   syncShellTranslations()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
