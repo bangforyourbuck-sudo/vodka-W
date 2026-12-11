@@ -21,7 +21,10 @@
 //! alive, each of the 95,000 held its own cache of the driver's code and
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
-//! session draws with.
+//! session draws with. Those few thousand, as draws of recent runs asked
+//! for them, are made and kept at the start (`super::drawn`), within a cap
+//! and while memory is not short, so a place an earlier run drew finds its
+//! pipelines made.
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
@@ -107,7 +110,8 @@ impl Pending {
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
-    /// if a draw has asked for it or if it cannot be made (which is kept
+    /// if a draw has asked for it (in this run, or in a recent one:
+    /// `super::drawn::keeps`) or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
     /// choice is made under the queue's lock, where a first ask queues it
@@ -135,7 +139,11 @@ impl Pending {
         // start after the first, the listed ones with a blob on disk are passed
         // over undescribed (no shader translation, no root signature). A draw
         // asking for it since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One a draw of a recent run asked for is made and kept as if asked
+        // for now (`super::drawn`), so its first draw in this run finds it.
+        let unasked = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let drawn = unasked && super::drawn::keeps(&self.key);
+        let warming = unasked && !drawn;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -186,7 +194,8 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let drawn = drawn && made.is_some();
+        let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -196,7 +205,13 @@ impl Pending {
             asked
         };
         if keep {
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+            let kept = if compute {
+                &KEPT_COMPUTE
+            } else if drawn {
+                &super::drawn::KEPT
+            } else {
+                &KEPT_FOR_DRAWS
+            };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
@@ -446,24 +461,15 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
-            let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                && let Some(base) = &p.base
-            {
-                // The next start makes the variant with its pipeline ([`listed`]).
-                super::created::note_quad(&base.key);
-            }
+            first_ask(p, crate::frame::current());
         }
         return made.as_ref();
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
-    }
+    // Taken down before it is queued: a worker making it keeps it, or has
+    // released it under the queue's lock and the ask queues it again
+    // ([`Pending::make`]).
+    first_ask(p, frame);
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -482,6 +488,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Takes down `frame` as the one a draw or dispatch first asked for `p` in,
+/// if none asked before; at that first ask, what the next start reads: the
+/// quad mask variant's pipeline, made with the variant ([`listed`]), and a
+/// graphics pipeline's key, made and kept (`super::drawn`).
+fn first_ask(p: &Pending, frame: u64) {
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    if let Some(base) = &p.base {
+        super::created::note_quad(&base.key);
+    }
+    if !p.computes() {
+        super::drawn::note(&p.key);
+    }
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -1211,6 +1235,8 @@ fn progress() {
                         made,
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        kept_drawn_before = super::drawn::KEPT.load(Ordering::Relaxed),
+                        drawn_before_released_memory_short = super::drawn::PAUSED_SKIPS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                 }
@@ -2021,6 +2047,7 @@ fn say_drained() {
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_drawn_before = super::drawn::KEPT.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
