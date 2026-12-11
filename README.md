@@ -62,12 +62,12 @@ FSR is also available for both upscaler and frame generator (`frame_generator = 
 
 ### Experimental: DLSS 5 Neural Rendering (RTX 50)
 
-Off by default. NVIDIA has not published a DLSS 5 SDK, so this drives the NGX feature the public headers only list as reserved, with the parameter names community integrations documented. It has been tried on one card so far (RTX 5080, SDR, model at 100%). If the driver refuses it, VODKA logs why, turns it off for the run and shows the picture unchanged.
+Off by default. NVIDIA has not published a DLSS 5 SDK, so this drives the NGX feature the public headers only list as reserved, with the parameter names community integrations documented. It has been tested on one card so far (RTX 5080, in SDR and HDR10 at every model resolution). If the driver refuses it, VODKA logs why, turns it off for the run and shows the picture unchanged.
 
 1. Copy NVIDIA's own signed `nvngx_dlssnr.dll` from a game that ships DLSS 5 into the `dlss` folder beside `nvngx_dlss.dll`. VODKA does not download it, and a modified copy (no valid signature) is refused.
 2. Enable an upscaler (DLSS, FSR or XeSS) and set `neural_rendering = on` in `settings.ini` (or the launcher's Upscaling tab, or `LARP_NR=1`). It can be switched live from the F10 menu, whose status line says whether it is active or why not.
 
-It runs on the finished picture at each present, before frame generation, in SDR and in HDR10 (an HDR10 picture is compressed into the SDR range the model expects, and the model's change is carried back without clipping highlights; scRGB is not supported). `neural_rendering_scale` (`100%`, `75%` or `50%`, also `LARP_NR_SCALE`) sets the resolution the model works at: lower costs less frame time, keeps the picture's own fine detail and carries the model's lighting over, but its finest skin and texture detail less so. `LARP_NR_INTENSITY` (0 to 1, default 1) scales the effect. At 100% on a 4K picture it cost about 12 ms per frame on an RTX 5080; expect extra VRAM too.
+It runs on the finished picture at each present, before frame generation, in SDR and in HDR10 (an HDR10 picture is compressed into the SDR range the model expects, and the model's change is carried back without clipping highlights; scRGB is not supported). `neural_rendering_scale` (`100%`, `75%` or `50%`, also `LARP_NR_SCALE`) sets the resolution the model works at: lower costs less frame time, keeps the picture's own fine detail and carries the model's lighting over, but its finest skin and texture detail less so. `LARP_NR_INTENSITY` (0 to 1, default 1) scales the effect. On an RTX 5080 at 4K the model cost about 12.4 ms per frame at 100%, 7.5 ms at 75% and 4 ms at 50%, the same in SDR and HDR10; expect extra VRAM too.
 
 ### PC Setup
 
