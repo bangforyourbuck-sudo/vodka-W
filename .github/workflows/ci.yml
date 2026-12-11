@@ -1,0 +1,95 @@
+name: CI
+
+# Builds VODKA and runs its tests on a Windows machine for every pull request
+# and every push to main, so a change that breaks the build or a test is
+# caught before it is merged or released.
+#
+# Two jobs run side by side:
+#   - "Rust tests": every crate in the main workspace (`cargo test --workspace`).
+#     The game's build script compiles the replacement shaders with dxc from
+#     the Windows SDK that GitHub's Windows machines already have.
+#   - "Launcher": the launcher's web UI (`pnpm build`, which also type-checks
+#     it), then the launcher program's own Rust tests, which embed that UI.
+#
+# No `cargo fmt` check: the tree is not formatted with rustfmt today.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rust:
+    name: Rust tests
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build tests
+        run: .github/scripts/run-logged.sh "Build" cargo test --workspace --locked --no-run
+
+      - name: Run tests
+        run: .github/scripts/run-logged.sh "Tests" cargo test --workspace --locked --no-fail-fast
+
+  launcher:
+    name: Launcher
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri -> target
+
+      - name: Install web UI dependencies
+        working-directory: launcher
+        run: ../.github/scripts/run-logged.sh "pnpm install" pnpm install --frozen-lockfile
+
+      - name: Build web UI
+        working-directory: launcher
+        run: ../.github/scripts/run-logged.sh "pnpm build" pnpm build
+
+      - name: Run launcher tests
+        working-directory: launcher/src-tauri
+        run: ../../.github/scripts/run-logged.sh "Launcher tests" cargo test --locked --no-fail-fast

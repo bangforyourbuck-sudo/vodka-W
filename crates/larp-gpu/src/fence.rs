@@ -324,7 +324,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
-            if crate::host::late() {
+            // Not in unit tests: settling makes the host D3D12 device on
+            // first use, which needs a GPU (on a machine without one, such
+            // as a CI runner, the waiter never got past it).
+            if cfg!(not(test)) && crate::host::late() {
                 crate::host::settle_for_fence();
             }
         });
