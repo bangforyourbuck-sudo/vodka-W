@@ -260,6 +260,10 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
+    "LARP_D3D12_BACKGROUND",
+    "LARP_DRIVER_CACHE_QUIET",
+    "LARP_HEAP_DIRECT",
+    "LARP_OBJECT_DIRECT",
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -483,6 +487,19 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
+    }
+    // Smoothness test switches: set only when on, so off is the game's default.
+    if launch.smooth_background_off {
+        child.env("LARP_D3D12_BACKGROUND", "0");
+    }
+    if launch.smooth_cache_quiet {
+        child.env("LARP_DRIVER_CACHE_QUIET", "1");
+    }
+    if launch.smooth_heap_direct {
+        child.env("LARP_HEAP_DIRECT", "1");
+    }
+    if launch.smooth_object_direct {
+        child.env("LARP_OBJECT_DIRECT", "1");
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
@@ -1442,6 +1459,10 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.smooth_background_off = true;
+        launch.smooth_cache_quiet = true;
+        launch.smooth_heap_direct = true;
+        launch.smooth_object_direct = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -1449,7 +1470,17 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_KEPT_MIPS_MB", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in [
+            "LARP_RESOLUTION",
+            "LARP_NO_TEARING",
+            "LARP_MIP_BIAS",
+            "LARP_KEPT_MIPS_MB",
+            "LARP_DSTORAGE_CACHE_GB",
+            "LARP_D3D12_BACKGROUND",
+            "LARP_DRIVER_CACHE_QUIET",
+            "LARP_HEAP_DIRECT",
+            "LARP_OBJECT_DIRECT",
+        ] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {

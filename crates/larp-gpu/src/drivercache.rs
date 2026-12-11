@@ -1,6 +1,18 @@
 //! Trims cold NVIDIA DXCache mappings from the Windows working set.
+//!
+//! `LARP_DRIVER_CACHE_QUIET=1` (off by default): a view found new is taken
+//! out only at a quiet time ([`quiet_now`]): at the menu once the pipeline
+//! warm-up has let the title go (`crate::pipeline::holding_input` was on and
+//! is off, the world not entered yet), or from [`QUIET_AFTER_WORLD`] after the
+//! world was first drawn; never during the warm-up or the world's first
+//! minutes, where the driver reads its compiled shaders back while the trim
+//! holds the working set's lock. Ported from RicerBoy/DropItLikeItsHot
+//! (larp-dilih 1.3, `drivercache.rs`, the Atlas package's C07; GPL-3.0-or-later),
+//! whose runs had 344 late first uses of pipelines with the trim 9 s into the
+//! world and none with it at the menu.
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Looks for views, then the thread ends.
@@ -16,6 +28,69 @@ fn switch() -> Option<(u64, bool)> {
         "1" => Some((60, true)),
         s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
     }
+}
+
+/// [`quiet_now`]: time after the world was first drawn.
+const QUIET_AFTER_WORLD: Duration = Duration::from_secs(120);
+
+/// Draws a frame from which the world is taken as drawn (the menu draws far
+/// fewer).
+const WORLD_DRAWS: f64 = 500.0;
+
+/// Whether the world has been drawn ([`frame_draws`]).
+static IN_WORLD: AtomicBool = AtomicBool::new(false);
+
+/// The frame line's draws a frame (every second): the world's first sight.
+pub(crate) fn frame_draws(draws: f64) {
+    if draws >= WORLD_DRAWS && !IN_WORLD.load(Ordering::Relaxed) {
+        IN_WORLD.store(true, Ordering::Relaxed);
+    }
+}
+
+/// `LARP_DRIVER_CACHE_QUIET` (off unless set on): views taken out at quiet
+/// times only ([`quiet_now`]). Read once.
+fn quiet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DRIVER_CACHE_QUIET").is_ok_and(|v| {
+            let v = v.trim();
+            ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w))
+        });
+        if on {
+            tracing::info!(
+                "driver shader cache: views taken out at quiet times only, at the menu after the warm-up or 120 s into the world (LARP_DRIVER_CACHE_QUIET=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether now is a quiet time for a trim: `held` the warm-up held the title
+/// at some point and `holding` it holds it now, `world` the time since the
+/// world was first drawn (none: not yet).
+fn quiet(held: bool, holding: bool, world: Option<Duration>) -> bool {
+    if holding {
+        return false;
+    }
+    match world {
+        Some(t) => t >= QUIET_AFTER_WORLD,
+        None => held,
+    }
+}
+
+/// [`quiet`] now (the world's first sight noted here: polled every second
+/// while a trim waits, so up to a second late).
+fn quiet_now() -> bool {
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static WORLD_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let holding = crate::pipeline::holding_input();
+    if holding {
+        HELD.store(true, Ordering::Relaxed);
+    }
+    let world = IN_WORLD
+        .load(Ordering::Relaxed)
+        .then(|| WORLD_AT.get_or_init(Instant::now).elapsed());
+    quiet(HELD.load(Ordering::Relaxed), holding, world)
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
@@ -60,6 +135,18 @@ fn run(every: u64, trim: bool) {
     let mut done: Vec<CacheView> = Vec::new();
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
+        // `LARP_DRIVER_CACHE_QUIET=1`: a trim waits for a quiet time (the
+        // views are looked for again after it).
+        if trim && quiet_on() && !quiet_now() {
+            let waited = Instant::now();
+            while !quiet_now() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            tracing::info!(
+                "driver shader cache (LARP_DRIVER_CACHE_QUIET), look {look}: waited {} s for a quiet time",
+                waited.elapsed().as_secs()
+            );
+        }
         let t0 = Instant::now();
         let views = find();
         done.retain(|view| views.contains(view));
@@ -329,5 +416,26 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn quiet_at_the_menu_after_the_warm_up_or_late_in_the_world() {
+        // The warm-up holds the title: never.
+        assert!(!quiet(true, true, None));
+        assert!(!quiet(true, true, Some(Duration::from_secs(600))));
+        // At the menu: once the warm-up has held and let go.
+        assert!(!quiet(false, false, None));
+        assert!(quiet(true, false, None));
+        // In the world: from 120 s after its first sight.
+        assert!(!quiet(true, false, Some(Duration::from_secs(9))));
+        assert!(quiet(false, false, Some(QUIET_AFTER_WORLD)));
+    }
+
+    #[test]
+    fn the_world_is_seen_from_500_draws_a_frame() {
+        frame_draws(120.0);
+        assert!(!IN_WORLD.load(Ordering::Relaxed));
+        frame_draws(WORLD_DRAWS);
+        assert!(IN_WORLD.load(Ordering::Relaxed));
     }
 }

@@ -24,6 +24,8 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+/// `LARP_D3D12_BACKGROUND=0`: the runtime's background shader work off.
+mod background;
 mod byteviews;
 mod cullfirst;
 pub mod nvprofile;
