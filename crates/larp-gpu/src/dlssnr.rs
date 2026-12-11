@@ -7,17 +7,20 @@
 //! driven with the parameter names the open-source community integrations
 //! found its model to read (OptiScaler's DLSS-NR forks, GPL-3.0: the names
 //! are the model's own; nothing of those projects is copied). It was tried
-//! on one card (a GeForce RTX 5080, SDR, the model at full size): every
-//! refusal is logged with NGX's result and ends neural rendering for the
-//! run, leaving the picture as the title made it.
+//! on one card (a GeForce RTX 5080, SDR and HDR10, at each model
+//! resolution, with NVIDIA's 310.8 and 310.9.16 models): every refusal is
+//! logged with NGX's result and ends neural rendering for the run, leaving
+//! the picture as the title made it.
 //!
 //! The model is NVIDIA's `nvngx_dlssnr.dll`, which the layer neither ships
-//! nor downloads: it is looked for in NGX's model folder (`LARP_DLSS_PATH`)
-//! and beside the program, and used only with a valid Authenticode
-//! signature. A modified model (the builds that open it to cards NVIDIA
-//! does not offer it on) has none and is refused; the layer does not get
-//! around the driver's own checks either. Whether the feature is made is
-//! the driver's answer: at the time of writing, GeForce RTX 50 cards only.
+//! nor downloads. NGX looks for it beside the program, then in its model
+//! folder (`LARP_DLSS_PATH`); it is used only if every copy there has a
+//! valid Authenticode signature made with NVIDIA Corporation's certificate.
+//! A modified model (the builds that open it to cards NVIDIA does not offer
+//! it on) has none and is refused, as is one signed by anyone else; the
+//! layer does not get around the driver's own checks either. Whether the
+//! feature is made is the driver's answer: at the time of writing, GeForce
+//! RTX 50 cards only.
 //!
 //! It runs at the title's present ([`present`], from `Host::present`), on
 //! the picture the title hands to the display, before frame generation
@@ -25,9 +28,12 @@
 //! guides are the frame's depth and motion vectors, the copies frame
 //! generation gathers at the title's upscaler dispatch
 //! ([`crate::dlssfg::peek_for_nr`]); a present without them (a menu, a
-//! film) is shown as it is. All on a list of ours that runs behind the
-//! title's lists and before the present's own (`dlssnr/shader.hlsl` does
-//! the colour work):
+//! film) is shown as it is. All on a list of ours on the graphics queue,
+//! behind the title's lists and before the present's own: behind every
+//! compute flight of the title's in the air too, and marked so that its
+//! later compute work goes behind it, since the picture and the guides
+//! may be made there (`Host::run_own_over_picture`). It holds the picture
+//! until it has run (`dlssnr/shader.hlsl` does the colour work):
 //!
 //! - a pass of ours makes the "proxy" the model is shown: the picture as
 //!   8-bit, display-encoded colour at the model's working size ([`scale`]:
@@ -263,28 +269,46 @@ impl Tuning {
     }
 }
 
-/// Where the model's file is, if it is there and validly signed: NGX's
-/// model folder, then beside the program. Looked for once.
+/// Whose certificate the model's file must be signed with.
+const SIGNER: &str = "NVIDIA Corporation";
+
+/// The folders NGX may load the model from, in the order it looks in them
+/// (`crate::dlss`: the program's own, then the model folder), each once.
+fn search_folders(program: Option<PathBuf>, model: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    for folder in program.into_iter().chain(model) {
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// Where the model's file is, if NGX can find one and every copy it may
+/// load is NVIDIA's, validly signed ([`SIGNER`]): the first in NGX's order
+/// ([`search_folders`]), which is the one it loads. Looked for once.
 fn runtime() -> &'static Result<PathBuf, String> {
     static RUNTIME_AT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     RUNTIME_AT.get_or_init(|| {
-        let folders = crate::dlss::model_folder()
-            .map(PathBuf::from)
-            .into_iter()
-            .chain(std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)));
-        let mut looked = Vec::new();
-        for folder in folders {
-            let path = folder.join(RUNTIME);
-            if path.is_file() {
-                // A modified model has no valid signature: not used.
-                return crate::streamline::verify_signature(&path).map(|()| path);
-            }
-            looked.push(folder.display().to_string());
+        let folders = search_folders(
+            std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)),
+            crate::dlss::model_folder().map(PathBuf::from),
+        );
+        let copies: Vec<PathBuf> =
+            folders.iter().map(|f| f.join(RUNTIME)).filter(|p| p.is_file()).collect();
+        // A modified model, or one signed by anyone but NVIDIA, is not
+        // used, and not passed over for a good copy in the other folder
+        // either: NGX might load it.
+        for copy in &copies {
+            crate::streamline::verify_signed_by(copy, SIGNER)?;
         }
-        Err(format!(
-            "{RUNTIME} not found (looked in {}); it comes with a DLSS 5 game, the layer does not download it",
-            if looked.is_empty() { "no folder: LARP_DLSS_PATH unset".to_owned() } else { looked.join(", ") }
-        ))
+        copies.into_iter().next().ok_or_else(|| {
+            let looked: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+            format!(
+                "{RUNTIME} not found (looked in {}); it comes with a DLSS 5 game, the layer does not download it",
+                if looked.is_empty() { "no folder".to_owned() } else { looked.join(", ") }
+            )
+        })
     })
 }
 
@@ -719,6 +743,19 @@ impl Pass {
     }
 }
 
+/// A title texture a list of ours reads or writes, held until that list
+/// has run (the title may let go of it before then), and let go of then
+/// the way the host lets go of what its lists name ([`crate::host::retire`]).
+struct Held(Option<ID3D12Resource>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(texture) = self.0.take() {
+            crate::host::retire(texture);
+        }
+    }
+}
+
 /// A list of ours and its allocator, and our fence's value behind its last run.
 struct OwnList {
     allocator: ID3D12CommandAllocator,
@@ -803,7 +840,9 @@ impl State {
 
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue
-    /// behind everything sent so far and signals our fence behind it.
+    /// behind everything sent to it so far and every compute flight in the
+    /// air, as a send the compute queue's later work goes behind
+    /// (`Host::run_own_over_picture`), and signals our fence behind it.
     /// False if there was no list or it did not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         let finished = self.reap();
@@ -858,7 +897,7 @@ impl State {
         }
         // The queue may have accepted the list before signalling failed:
         // what it names cannot be let go without the fence.
-        if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
+        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
             crate::host::fail(format_args!(
                 "DLSS neural rendering: a submitted list could not be tracked ({error})"
             ));
@@ -1368,12 +1407,14 @@ pub(crate) fn present(
             }
         }
     }
-    // Until that list has run: the frame's guides and our textures.
+    // Until that list has run: the frame's guides, our textures, and the
+    // title's picture it reads and writes.
     s.retire(Box::new((
         inputs.hold,
         inputs.depth,
         inputs.vectors,
         textures,
+        Held(Some(shown.texture.clone())),
     )));
 }
 
@@ -1558,5 +1599,46 @@ mod tests {
         ask(Some(false));
         assert!(!asked());
         ask(None);
+    }
+
+    #[test]
+    fn the_model_is_looked_for_beside_the_program_first_and_in_each_folder_once() {
+        let program = PathBuf::from(r"C:\game");
+        let model = PathBuf::from(r"C:\game\dlss");
+        assert_eq!(
+            search_folders(Some(program.clone()), Some(model.clone())),
+            [program.clone(), model.clone()]
+        );
+        assert_eq!(
+            search_folders(Some(program.clone()), Some(program.clone())),
+            [program]
+        );
+        assert_eq!(search_folders(None, Some(model.clone())), [model]);
+        assert!(search_folders(None, None).is_empty());
+    }
+
+    #[test]
+    fn a_valid_signature_counts_only_with_the_signers_certificate() {
+        // Files with an embedded signature of Microsoft's on most Windows
+        // machines (GitHub's runners included); with none of them here,
+        // there is nothing to try.
+        let candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+        ];
+        let Some(file) = candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|file| crate::streamline::verify_signature(file).is_ok())
+        else {
+            return;
+        };
+        assert_eq!(
+            crate::streamline::verify_signed_by(file, "Microsoft Corporation"),
+            Ok(())
+        );
+        let refused = crate::streamline::verify_signed_by(file, SIGNER).unwrap_err();
+        assert!(refused.contains("not NVIDIA Corporation"), "{refused}");
     }
 }
