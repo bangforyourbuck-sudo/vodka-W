@@ -565,6 +565,9 @@ pub(crate) struct Stage {
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
+    /// It runs the translation that reads every table constant view through the
+    /// lists (`Shader::lists_translated`): its pipeline's root SRVs of them passed 64 dwords.
+    pub(crate) lists: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -589,6 +592,9 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// The table constant views it reads through root SRVs of their own
+    /// (`direct_constants`, larp #3458): their entries are in no list of `tables`.
+    pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
 }
 
 /// One table of a [`Plan`].
@@ -638,7 +644,12 @@ impl Plan {
                 .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
                 .map(|u| (u.slot, u.dword));
         }
-        let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        // (A constant view read through a root SRV of its own is no list's.)
+        let direct = |u: &larp_shader::UsedResource| {
+            u.kind == larp_shader::ResourceType::Cbv
+                && host.direct_constants.iter().any(|d| (d.table_param, d.entry) == (u.slot, u.table_offset_dwords / 8))
+        };
+        let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table && !direct(u)).copied().collect();
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -706,6 +717,7 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            direct: host.direct_constants.clone(),
         }
     }
 
@@ -719,6 +731,8 @@ impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
             self.shader.quad_translated()
+        } else if self.lists {
+            self.shader.lists_translated()
         } else if self.fallback {
             self.shader.unreplaced_translated()
         } else {
@@ -767,6 +781,20 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+}
+
+/// The dwords `params` take of a root signature (D3D12 allows 64): a table
+/// one, a root view two, root constants their count.
+fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            // SAFETY: the member of the union a parameter of that type has.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            _ => 2,
+        })
+        .sum()
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -848,6 +876,11 @@ impl HostPipeline {
                 s.translated()
             }
         }
+        // A stage's translation, or (`lists`) the one that reads every table constant view
+        // through the lists (`Shader::lists_translated`), as it read them before larp #3458.
+        fn translation_as(s: &Shader, quad: bool, fallback: bool, lists: bool) -> Option<&Translated> {
+            if lists && !quad { s.lists_translated() } else { translation(s, quad, fallback) }
+        }
         let can_fallback =
             !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
         for &(s, _, quad) in &stages {
@@ -873,201 +906,223 @@ impl HostPipeline {
                 || slot == larp_shader::emit::SLOT_STRIDES
                 || slot == larp_shader::emit::SLOT_MEMORY
         };
-        let both_use_sys_srv = |slot: u8| -> bool {
-            compute.is_none()
-                && stages.len() >= 2
-                && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
-                })
-        };
-        let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
-
-        // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        let mut samplers = Vec::new();
-        // Where the driver keeps the static samplers (`super::samplers`).
-        let mut places: Vec<u8> = Vec::new();
-        let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback)?;
-            let t = &translated.host;
-            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
-            let mut stage = Stage {
-                shader: shader.clone(),
-                user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                fallback: stage_fallback,
-                plan: translated.plan(),
+        // Which stages read their table constant views through the lists (larp #3458): none
+        // at first; past the root signature's 64 dwords, every stage with root SRVs of them,
+        // as before they had them, so a pipeline that fit then still fits.
+        let mut lists = vec![false; stages.len()];
+        let (params, _ranges, samplers, places, bound) = loop {
+            let both_use_sys_srv = |slot: u8| -> bool {
+                compute.is_none()
+                    && stages.len() >= 2
+                    && is_shared_sys_srv(slot)
+                    && stages.iter().zip(&lists).all(|(&(s, _, q), &l)| {
+                        translation_as(s, q, fallback, l).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                    })
             };
-            let dwords = t.user_data_dwords();
-            if dwords > 0 {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
+            let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
+
+            // The root signature the translated shaders' bindings define.
+            let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+            // The ranges table parameters point at, alive until the root
+            // signature is made.
+            let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+            let mut samplers = Vec::new();
+            // Where the driver keeps the static samplers (`super::samplers`).
+            let mut places: Vec<u8> = Vec::new();
+            let mut bound = Vec::new();
+            for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
+                let translated = translation_as(shader, quad, fallback, lists[k])?;
+                let t = &translated.host;
+                let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
+                let mut stage = Stage {
+                    shader: shader.clone(),
+                    user_data: None,
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                    heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
+                    quad,
+                    fallback: stage_fallback,
+                    lists: lists[k] && !quad,
+                    plan: translated.plan(),
+                };
+                let dwords = t.user_data_dwords();
+                if dwords > 0 {
+                    stage.user_data = Some((params.len() as u32, dwords));
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Constants: D3D12_ROOT_CONSTANTS {
+                                ShaderRegister: 0,
+                                RegisterSpace: USER_DATA_SPACE,
+                                Num32BitValues: dwords,
+                            },
                         },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
-            for (slots, kind, out) in [
-                (
-                    &t.root_cbvs,
-                    D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    &mut stage.root_cbvs,
-                ),
-                (
-                    &t.root_srvs,
-                    D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    &mut stage.root_srvs,
-                ),
-                (
-                    &t.root_uavs,
-                    D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    &mut stage.root_uavs,
-                ),
-            ] {
-                for &slot in slots {
-                    let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // A one-view table: the title's root UAVs, a view of
-                    // the buffer's host copy whose size bounds the shader's
-                    // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
-                    // root descriptor: the title's root SRVs and constant
-                    // views, at their bytes in the host copy
-                    // (`crate::draw`), and ours (the tables of strides and
-                    // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
-                    };
-                    if tabled {
-                        // Descriptors for both `SLOT_TABLES` and root UAV
-                        // one-view tables are written before
-                        // `Set*RootDescriptorTable` and held in `self.dynamic`
-                        // until GPU execution finishes (never volatile). For
-                        // `SLOT_TABLES`, the scratch chunk is CPU-written
-                        // before `ExecuteCommandLists` and read-only on the
-                        // GPU, unlocking scalar/uniform constant-cache loads
-                        // on NVIDIA Ampere.
-                        let range_flags = if uav {
-                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        ShaderVisibility: visibility,
+                    });
+                }
+                for (slots, kind, out) in [
+                    (
+                        &t.root_cbvs,
+                        D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        &mut stage.root_cbvs,
+                    ),
+                    (
+                        &t.root_srvs,
+                        D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        &mut stage.root_srvs,
+                    ),
+                    (
+                        &t.root_uavs,
+                        D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        &mut stage.root_uavs,
+                    ),
+                ] {
+                    for &slot in slots {
+                        let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                        // A one-view table: the title's root UAVs, a view of
+                        // the buffer's host copy whose size bounds the shader's
+                        // writes, and our table lists (`SLOT_TABLES`), which the
+                        // view of the scratch chunk bounds. Everything else is a
+                        // root descriptor: the title's root SRVs and constant
+                        // views, at their bytes in the host copy
+                        // (`crate::draw`), and ours (the tables of strides and
+                        // of raw view shifts, the directory of title memory by
+                        // address and its fault notes, ray tracing's).
+                        let tabled = if uav {
+                            !(slot == larp_shader::emit::SLOT_FAULTS
+                                || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                                || crate::rt::is_positions_slot(slot))
                         } else {
-                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                         };
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                            RangeType: if uav {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                        if tabled {
+                            // Descriptors for both `SLOT_TABLES` and root UAV
+                            // one-view tables are written before
+                            // `Set*RootDescriptorTable` and held in `self.dynamic`
+                            // until GPU execution finishes (never volatile). For
+                            // `SLOT_TABLES`, the scratch chunk is CPU-written
+                            // before `ExecuteCommandLists` and read-only on the
+                            // GPU, unlocking scalar/uniform constant-cache loads
+                            // on NVIDIA Ampere.
+                            let range_flags = if uav {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                             } else {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                            },
-                            NumDescriptors: 1,
-                            BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: range_flags,
-                            OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
-                        params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                                    NumDescriptorRanges: 1,
-                                    pDescriptorRanges: range,
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            };
+                            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                                RangeType: if uav {
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                                } else {
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                                 },
-                            },
-                            ShaderVisibility: visibility,
-                        });
-                        continue;
-                    }
-                    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && both_use_sys_srv(slot) {
-                        if let Some(&(_, param)) = shared_sys_srvs.iter().find(|&&(s, _)| s == slot) {
-                            out.push((slot, param));
+                                NumDescriptors: 1,
+                                BaseShaderRegister: u32::from(slot),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: range_flags,
+                                OffsetInDescriptorsFromTableStart: 0,
+                            }));
+                            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                            out.push((slot, params.len() as u32));
+                            params.push(D3D12_ROOT_PARAMETER1 {
+                                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                        NumDescriptorRanges: 1,
+                                        pDescriptorRanges: range,
+                                    },
+                                },
+                                ShaderVisibility: visibility,
+                            });
                             continue;
                         }
-                        let param = params.len() as u32;
-                        shared_sys_srvs.push((slot, param));
-                        out.push((slot, param));
+                        if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && both_use_sys_srv(slot) {
+                            if let Some(&(_, param)) = shared_sys_srvs.iter().find(|&&(s, _)| s == slot) {
+                                out.push((slot, param));
+                                continue;
+                            }
+                            let param = params.len() as u32;
+                            shared_sys_srvs.push((slot, param));
+                            out.push((slot, param));
+                            params.push(D3D12_ROOT_PARAMETER1 {
+                                ParameterType: kind,
+                                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                        ShaderRegister: u32::from(slot),
+                                        RegisterSpace: ROOT_CBV_SPACE,
+                                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    },
+                                },
+                                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                            });
+                            continue;
+                        }
+                        let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                        } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                            if is_shared_sys_srv(slot) {
+                                // CPU-written asynchronously while GPU executes.
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            } else if larp_shader::emit::is_direct_constant_slot(slot) {
+                                // A table constant view's bytes (larp #3458): in a host copy a
+                                // later copy of the same list may refresh while the root view
+                                // stays set (`Sent` skips setting the same address again).
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            } else {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            }
+                        } else {
+                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                        };
+                        out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: kind,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
                                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                     ShaderRegister: u32::from(slot),
                                     RegisterSpace: ROOT_CBV_SPACE,
-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    Flags: desc_flags,
                                 },
                             },
-                            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                            ShaderVisibility: visibility,
                         });
-                        continue;
                     }
-                    let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                    } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                        if is_shared_sys_srv(slot) {
-                            // CPU-written asynchronously while GPU executes.
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                        } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                        } else {
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                        }
-                    } else {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                    };
-                    out.push((slot, params.len() as u32));
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: desc_flags,
-                            },
-                        },
+                }
+                places.extend(super::samplers::places(&host.device, &t.static_samplers));
+                for (n, s) in t.static_samplers.iter().enumerate() {
+                    samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                        Filter: D3D12_FILTER(s.filter as i32),
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                        MipLODBias: s.mip_lod_bias,
+                        MaxAnisotropy: s.max_anisotropy,
+                        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                        MinLOD: s.min_lod,
+                        MaxLOD: s.max_lod,
+                        ShaderRegister: n as u32,
+                        RegisterSpace: SAMPLER_SPACE,
                         ShaderVisibility: visibility,
                     });
                 }
+                bound.push(stage);
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
+            let promoted: Vec<bool> = bound.iter().map(|s: &Stage| !s.plan.direct.is_empty()).collect();
+            if root_dwords(&params) <= 64 || !promoted.contains(&true) || lists.contains(&true) {
+                break (params, ranges, samplers, places, bound);
             }
-            bound.push(stage);
-        }
+            lists = promoted;
+        };
+        // From here on, each stage's code is the translation it was bound with.
+        let translation = |s: &Shader, quad: bool, _fallback: bool| {
+            let k = stages.iter().position(|&(t, _, q)| std::ptr::eq(t.as_ref(), s) && q == quad)?;
+            translation_as(stages[k].0, quad, fallback, lists[k])
+        };
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()

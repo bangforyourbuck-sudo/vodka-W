@@ -72,6 +72,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Its translation that reads every table constant view through the lists
+    /// ([`Shader::lists_translated`]).
+    lists: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -175,6 +178,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
             })
         })
         .clone()
@@ -288,7 +292,10 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                // A program with a replacement: its views read as the replacement's code reads
+                // them, through the lists (`shader_replace::has`).
+                let lists = crate::shader_replace::has(&self.hash, self.stage);
+                let mut done = translate(&self.container, false, lists, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -437,7 +444,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, false, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -486,7 +493,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, false, None);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -513,6 +520,18 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// The translation that reads every table constant view through the lists
+    /// (`larp_shader::emit::translate_with_lists`), made on first use: for a
+    /// pipeline whose stages' root SRVs of those views pass the root signature's
+    /// 64 dwords (`host::bindings`).
+    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
+        timed(&self.lists, || {
+            translate(&self.container, false, true, None)
+                .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
+                .ok()
+        })
     }
 }
 
@@ -612,6 +631,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        lists: OnceLock::new(),
     }))
 }
 
@@ -637,10 +657,13 @@ fn untranslated(
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// (`larp_shader::emit::translate_quad_masked`), or with `lists` the one that
+/// reads every table constant view through the lists
+/// (`larp_shader::emit::translate_with_lists`).
 fn translate(
     container: &[u8],
     quad_masked: bool,
+    lists: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
@@ -656,6 +679,8 @@ fn translate(
     }
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if lists {
+        crate::shader_cache::host_shader_with_lists(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
