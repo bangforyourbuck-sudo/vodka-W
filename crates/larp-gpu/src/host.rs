@@ -14466,6 +14466,9 @@ impl Host {
                 }
             }
         }
+        // Neural rendering, where it is on, makes the picture the model's
+        // before anything below reads it (`crate::dlssnr`).
+        crate::dlssnr::present(self, shown, size, format);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);

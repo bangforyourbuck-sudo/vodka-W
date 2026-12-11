@@ -707,7 +707,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
-fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &std::path::Path) -> Result<(), String> {
     #[repr(C)]
     struct FileInfo {
         size: u32,

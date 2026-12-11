@@ -60,6 +60,15 @@ reflex = on
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+### Experimental: DLSS 5 Neural Rendering (RTX 50)
+
+Off by default and **untested on real hardware so far**: NVIDIA has not published a DLSS 5 SDK, so this drives the NGX feature the public headers only list as reserved, with the parameter names community integrations documented. If the driver refuses it, VODKA logs why, turns it off for the run and shows the picture unchanged.
+
+1. Copy NVIDIA's own signed `nvngx_dlssnr.dll` from a game that ships DLSS 5 into the `dlss` folder beside `nvngx_dlss.dll`. VODKA does not download it, and a modified copy (no valid signature) is refused.
+2. Enable an upscaler (DLSS, FSR or XeSS) and set `neural_rendering = on` in `settings.ini` (or the launcher's Upscaling tab, or `LARP_NR=1`). It can be switched live from the F10 menu, whose status line says whether it is active or why not.
+
+It runs on the finished SDR picture at each present, before frame generation. Not applied with HDR10. `LARP_NR_INTENSITY` (0 to 1, default 1) scales the effect. Expect a few milliseconds per frame and extra VRAM.
+
 ### PC Setup
 
 The launcher's **PC Setup** page (opened once on first start) checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.

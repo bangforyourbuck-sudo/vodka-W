@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Experimental
+- **DLSS 5 neural rendering, opt-in and untested on hardware (`neural_rendering = on` / `LARP_NR=1`, RTX 50 only):**
+  - New `crates/larp-gpu/src/dlssnr.rs` evaluates NGX feature 18 on the finished SDR picture at the present, before frame generation, guided by the depth and motion vectors frame generation already copies at the upscaler dispatch.
+  - Needs NVIDIA's signed `nvngx_dlssnr.dll` supplied by the user in the `dlss` folder; it is not downloaded, unsigned or modified copies are refused, and no driver check is bypassed. Any NGX refusal is logged and turns the feature off for the run.
+  - Not applied to HDR10 output. `LARP_NR_INTENSITY` (0–1) scales the effect. Added to the F10 Picture menu and the launcher's Upscaling tab.
+
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
 
 > **First launch after upgrading (~5–7 min one-time, >92% cache preserved):** Fixing the `narrow_guarded_selects` shader compiler bug triggers a one-time CPU DXIL re-translation and recompiles only the ~5% of pipelines (`~5,520` of `107,356`) whose DXIL actually changed — **over 92% of your existing D3D12 pipeline blobs remain cached on disk**. Every launch after that uses the new **Warm Pipeline Manifest** (`warm-manifest-v1.bin`) and completes startup in **~10 seconds**.

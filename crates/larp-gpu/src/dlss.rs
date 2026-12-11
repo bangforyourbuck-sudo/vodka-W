@@ -522,6 +522,10 @@ impl Map {
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
     pub(crate) allocate: GetParams,
+    /// `NVSDK_NGX_D3D12_GetCapabilityParameters`: a map of the caller's own
+    /// with the core's capabilities in it ([`crate::dlssnr`] makes its
+    /// feature with one).
+    pub(crate) capability: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
     pub(crate) evaluate: EvaluateFeature,
@@ -538,6 +542,17 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+
+/// The core, once [`prepare`] made it ready.
+pub(crate) fn ngx() -> Option<&'static Ngx> {
+    NGX.get()
+}
+
+/// The folder NGX looks for its models in after the program's own
+/// (`LARP_DLSS_PATH`).
+pub(crate) fn model_folder() -> Option<String> {
+    std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty())
+}
 
 pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
@@ -739,7 +754,7 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -802,6 +817,7 @@ pub fn prepare() -> Result<String, String> {
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         allocate,
+        capability: get_capability,
         destroy,
         create,
         evaluate,

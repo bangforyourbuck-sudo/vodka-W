@@ -44,6 +44,9 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// DLSS 5 neural rendering on the finished picture
+    /// (`larp_gpu::dlssnr`, experimental): 0 off, 1 on.
+    NeuralRendering,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -86,6 +89,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::NeuralRendering => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
@@ -110,6 +114,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::NeuralRendering
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -473,6 +478,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural Rendering (DLSS 5)",
+        about: "Experimental. NVIDIA's DLSS 5 model relights the finished picture. GeForce RTX 50 only; needs NVIDIA's signed nvngx_dlssnr.dll (from a DLSS 5 game, not downloaded) in the dlss folder, and DLSS, FSR or XeSS upscaling. Not applied to HDR10. Costs frame time and VRAM.",
+        target: Target::NeuralRendering,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_NR"),
     },
     Setting {
         key: "frame_generation",
