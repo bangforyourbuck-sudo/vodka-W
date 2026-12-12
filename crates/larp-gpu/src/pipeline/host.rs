@@ -1123,6 +1123,24 @@ impl HostPipeline {
             let k = stages.iter().position(|&(t, _, q)| std::ptr::eq(t.as_ref(), s) && q == quad)?;
             translation_as(stages[k].0, quad, fallback, lists[k])
         };
+        // The code each stage is made with, from the same translation: a stage bound
+        // through the lists takes that translation's DXIL, not the (sheddable) default one,
+        // which reads its table constant views as root SRVs this root signature lacks.
+        let dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .enumerate()
+            .map(|(k, &(s, _, quad))| {
+                if lists[k] && !quad {
+                    s.lists_translated().map(|t| Arc::from(t.host.dxil.as_slice()))
+                } else {
+                    dxils[k].clone()
+                }
+            })
+            .collect();
+        if dxils.iter().any(Option::is_none) {
+            tracing::warn!(?shaders, "host pipeline: shader DXIL through the lists unavailable");
+            return None;
+        }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
