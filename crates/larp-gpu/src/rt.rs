@@ -184,6 +184,7 @@ struct Copies {
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
+    batch_copies: bool,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
@@ -309,7 +310,11 @@ fn make_ready() -> Option<Ready> {
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
-    let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
+    let batched = crate::renderopt::enabled("LARP_RT_BATCH_COPIES")
+        .then(|| pass(device, "paired triangle positions", &paired_triangles(), &TRIANGLES_ROOT))
+        .flatten();
+    let batch_copies = batched.is_some();
+    let triangles = batched.or_else(|| pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT))?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
@@ -332,7 +337,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, batch_copies, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -782,6 +787,12 @@ fn count(hash: &str, what: usize) {
 }
 /// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
+static REDIRECTED_BUILDS: AtomicU64 = AtomicU64::new(0);
+static PAIRED_COPIES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn build_activity() -> (u64, u64) {
+    (REDIRECTED_BUILDS.load(Ordering::Relaxed), PAIRED_COPIES.load(Ordering::Relaxed))
+}
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
 /// stride, procedural, the layout, a description that cannot be read) are of the description
@@ -3545,8 +3556,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
-    // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
@@ -3664,11 +3673,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => Ok(at),
+                Some((at, _)) => BuildScratch::TitleAddress(at),
                 None => {
                     let at = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
-                    Err(at)
+                    BuildScratch::LayerOffset(at)
                 }
             };
             // Record the structure's size independently of its reusable backing capacity.
@@ -3677,7 +3686,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             } else {
                 info.ResultDataMaxSizeInBytes
             };
-            build_memory.push((scratch, need, size));
+            build_memory.push(BuildMemory { scratch, need, size });
             l.keep(&resource);
             collect_build_resource(&mut build_resources, &resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
@@ -3831,11 +3840,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
-        None
-    } else {
+    let scratch = if scratch_len != 0 {
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
@@ -3850,6 +3856,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             return passes;
         };
         Some(scratch)
+    } else if descs.len() > 1 && parallel_builds() && !ordered_disjoint(&build_memory) {
+        let builds = descs.iter().zip(&mut build_memory).map(|((desc, k, _), memory)| {
+            (jobs[*k].top, desc.DestAccelerationStructureData, memory)
+        });
+        parallel_scratch(builds, |bytes| {
+            buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch")
+        })
+    } else {
+        None
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
@@ -3883,20 +3898,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
-        let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        let title_scratch = build_memory.iter().any(|memory| matches!(memory.scratch, BuildScratch::TitleAddress(_)));
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
-            desc.ScratchAccelerationStructureData = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
+        for ((desc, k, slot), memory) in descs.iter_mut().zip(build_memory) {
+            desc.ScratchAccelerationStructureData = memory.scratch.address(base);
             if batch.as_mut().is_some_and(|batch| {
                 batch.push(
                     jobs[*k].top,
                     desc.DestAccelerationStructureData,
-                    result_size,
+                    memory.size,
                     desc.ScratchAccelerationStructureData,
-                    scratch_size,
+                    memory.need,
                 )
             }) {
                 l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
@@ -3960,6 +3972,72 @@ impl InstanceBatch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildScratch {
+    TitleAddress(u64),
+    LayerOffset(u64),
+}
+
+impl BuildScratch {
+    fn address(self, base: u64) -> u64 {
+        match self {
+            Self::TitleAddress(address) => address,
+            Self::LayerOffset(offset) => base + offset,
+        }
+    }
+}
+
+struct BuildMemory {
+    scratch: BuildScratch,
+    need: u64,
+    size: u64,
+}
+
+fn parallel_builds() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::renderopt::enabled("LARP_RT_PARALLEL"))
+}
+
+fn ordered_disjoint(memory: &[BuildMemory]) -> bool {
+    memory.windows(2).all(|pair| match (pair[0].scratch, pair[1].scratch) {
+        (BuildScratch::TitleAddress(a), BuildScratch::TitleAddress(b)) => a.saturating_add(pair[0].need.max(1)) <= b,
+        _ => false,
+    })
+}
+
+const PARALLEL_SCRATCH_LIMIT: u64 = 16 << 20;
+
+fn parallel_scratch<'a, T>(
+    builds: impl Iterator<Item = (bool, u64, &'a mut BuildMemory)>,
+    allocate: impl FnOnce(u64) -> Option<T>,
+) -> Option<T> {
+    let mut batch = BuildBatch::default();
+    let mut bytes = 0;
+    let mut redirects = Vec::new();
+    for (top, dest, memory) in builds {
+        let BuildScratch::TitleAddress(title) = memory.scratch else { return None };
+        batch.push_with(top, dest, memory.size, title, memory.need, || {
+            if memory.need.max(1) > PARALLEL_SCRATCH_LIMIT - bytes {
+                return false;
+            }
+            redirects.push((&mut memory.scratch, bytes));
+            bytes += memory.need.max(1).next_multiple_of(256);
+            true
+        });
+    }
+    if bytes == 0 {
+        return None;
+    }
+    // Commit offsets only after allocation. Recording checks the actual GPU
+    // addresses again, so allocation failure keeps the original barriers.
+    let buffer = allocate(bytes)?;
+    REDIRECTED_BUILDS.fetch_add(redirects.len() as u64, Ordering::Relaxed);
+    for (scratch, offset) in redirects {
+        *scratch = BuildScratch::LayerOffset(offset);
+    }
+    Some(buffer)
+}
+
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
 /// read any mapped BLAS, so changing levels ends the batch.
@@ -3973,14 +4051,30 @@ struct BuildBatch {
 impl BuildBatch {
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        self.push_with(top, dest, result_size, scratch, scratch_size, || false)
+    }
+
+    fn push_with(
+        &mut self,
+        top: bool,
+        dest: u64,
+        result_size: u64,
+        scratch: u64,
+        scratch_size: u64,
+        redirect: impl FnOnce() -> bool,
+    ) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
-            || overlaps(&self.results, dest, dest_end)
-            || overlaps(&self.scratch, scratch, scratch_end);
+        let dependency = self.top.is_some_and(|old| old != top) || overlaps(&self.results, dest, dest_end);
+        let conflict = !dependency && overlaps(&self.scratch, scratch, scratch_end);
+        if conflict && !top && redirect() {
+            self.results.insert(dest, dest_end);
+            return false;
+        }
+        let barrier = dependency || conflict;
         if barrier {
             self.results.clear();
             self.scratch.clear();
@@ -4026,10 +4120,59 @@ mod uav_barrier_tests {
 
 #[cfg(test)]
 mod build_batch_tests {
+    use super::BuildScratch::{LayerOffset, TitleAddress};
     use super::{
-        BuildBatch, InstanceBatch, InstanceWait, changed_position_views, instance_table, ordered_scratch_addresses, scratch_range,
+        BuildBatch, BuildMemory, InstanceBatch, InstanceWait, PARALLEL_SCRATCH_LIMIT, changed_position_views,
+        instance_table, ordered_disjoint, ordered_scratch_addresses, parallel_scratch, scratch_range,
     };
     use std::sync::Arc;
+
+    fn build(need: u64) -> BuildMemory {
+        BuildMemory { scratch: TitleAddress(0x8000), need, size: 256 }
+    }
+
+    #[test]
+    fn ordered_disjoint_scratch_skips_planning_and_unordered_ranges_need_no_buffer() {
+        let mut builds = [build(256), build(256)];
+        assert!(!ordered_disjoint(&builds));
+        builds[1].scratch = TitleAddress(0x8100);
+        assert!(ordered_disjoint(&builds));
+        builds.reverse();
+        assert!(!ordered_disjoint(&builds));
+        let plan = builds.iter_mut().enumerate().map(|(i, m)| (false, 256 * i as u64, m));
+        assert_eq!(parallel_scratch(plan, |_| panic!("unexpected allocation")), None::<u64>);
+    }
+
+    #[test]
+    fn parallel_blas_redirects_only_scratch_conflicts_and_retains_result_dependencies() {
+        let mut builds = [
+            (false, 0x1000, build(256)),
+            (false, 0x1100, build(257)),
+            (false, 0x1200, build(1)),
+            (false, 0x1100, build(256)),
+            (true, 0x1300, build(256)),
+            (true, 0x1400, build(256)),
+        ];
+        let plan = builds.iter_mut().map(|(top, dest, memory)| (*top, *dest, memory));
+        assert_eq!(parallel_scratch(plan, Some), Some(768));
+        let mut batch = BuildBatch::default();
+        let barriers = builds.map(|(top, dest, memory)| {
+            let scratch = memory.scratch.address(0x10000);
+            batch.push(top, dest, memory.size, scratch, memory.need)
+        });
+        assert_eq!(barriers, [false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn parallel_scratch_preserves_title_addresses_on_failure_or_exhaustion() {
+        let mut builds = [build(256), build(PARALLEL_SCRATCH_LIMIT), build(0), build(u64::MAX)];
+        let plan = builds.iter_mut().enumerate().map(|(i, m)| (false, 256 * i as u64, m));
+        assert_eq!(parallel_scratch(plan, |_| None::<u64>), None);
+        assert!(builds.iter().all(|m| m.scratch == TitleAddress(0x8000)));
+        let plan = builds.iter_mut().enumerate().map(|(i, m)| (false, 256 * i as u64, m));
+        assert_eq!(parallel_scratch(plan, Some), Some(PARALLEL_SCRATCH_LIMIT));
+        assert_eq!(builds.map(|m| m.scratch), [TitleAddress(0x8000), LayerOffset(0), TitleAddress(0x8000), TitleAddress(0x8000)]);
+    }
 
     #[test]
     fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {
@@ -4240,53 +4383,107 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     made
 }
 
-/// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
-/// one dispatch a geometry, from the geometry descriptions as the build takes them (the
-/// decoded indices and positions in place of the console's formats).
+/// Each row gets one group and its own index view. The second uses the otherwise idle
+/// transform SRV, so only the vertices have to be shared.
+fn paired_indices(
+    t: &D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    triangles: u32,
+    next: Option<&D3D12_RAYTRACING_GEOMETRY_DESC>,
+) -> Option<(u32, u64)> {
+    let next = next?;
+    let count = triangles_of(next);
+    // SAFETY: `geometry` only produces triangle descriptions.
+    let other = unsafe { next.Anonymous.Triangles };
+    ((1..=64).contains(&triangles)
+        && (1..=64).contains(&count)
+        && t.Transform3x4 == 0
+        && other.Transform3x4 == 0
+        && t.IndexBuffer != 0
+        && other.IndexBuffer != 0
+        && t.IndexFormat == other.IndexFormat
+        && t.VertexFormat == other.VertexFormat
+        && t.VertexBuffer == other.VertexBuffer
+        && t.VertexCount == other.VertexCount)
+        .then_some((count, other.IndexBuffer))
+}
+
+struct TriangleDispatch {
+    constants: [u32; 16],
+    views: [u64; 3],
+    groups: u32,
+    rows: u32,
+    written: u32,
+}
+
+fn triangle_dispatch(
+    t: &D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    pool: u64,
+    geometry: u32,
+    geometries: u32,
+    first: u32,
+    triangles: u32,
+    pair: Option<(u32, u64)>,
+) -> TriangleDispatch {
+    let align = |a: u64| (a & !15, (a & 15) as u32);
+    let index_size = match t.IndexFormat {
+        DXGI_FORMAT_R16_UINT => 2,
+        DXGI_FORMAT_R32_UINT => 4,
+        _ => 0,
+    };
+    // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
+    // pool's)
+    let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { pool };
+    let (vb, vbias) = align(any);
+    let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
+    let rows = 1 + u32::from(pair.is_some());
+    let (second, auxiliary) = pair.unwrap_or((0, t.Transform3x4));
+    let (tf, tbias) = align(if auxiliary != 0 { auxiliary } else { any });
+    let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+    let constants = [
+        triangles,
+        first,
+        geometry,
+        geometries,
+        t.VertexFormat.0 as u32,
+        t.VertexBuffer.StrideInBytes as u32,
+        t.VertexCount,
+        vbias,
+        index_size,
+        ibias,
+        u32::from(t.Transform3x4 != 0),
+        tbias,
+        groups * 64,
+        second,
+        0,
+        0,
+    ];
+    TriangleDispatch { constants, views: [vb, ib, tf], groups, rows, written: triangles + second }
+}
+
+/// Records [`TRIANGLES`] from the geometry descriptions as the build takes them, one
+/// geometry per dispatch or a compatible pair within the same bottom level.
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline_static("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
-    let align = |a: u64| (a & !15, (a & 15) as u32);
     let mut previous_views = None;
+    let mut pairs = 0u64;
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
-        for (g, d) in job.geometries.iter().enumerate() {
+        let mut g = 0;
+        while let Some(d) = job.geometries.get(g) {
             let triangles = triangles_of(d);
             // SAFETY: triangle descriptions (`geometry` makes only those).
             let t = unsafe { d.Anonymous.Triangles };
-            let index_size = match t.IndexFormat {
-                DXGI_FORMAT_R16_UINT => 2,
-                DXGI_FORMAT_R32_UINT => 4,
-                _ => 0,
+            let pair = if copies.batch_copies {
+                paired_indices(&t, triangles, job.geometries.get(g + 1))
+            } else {
+                None
             };
-            // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
-            // pool's)
-            let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
-            let (vb, vbias) = align(any);
-            let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
-            let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
-            let constants = [
-                triangles,
-                first,
-                g as u32,
-                geometries,
-                t.VertexFormat.0 as u32,
-                t.VertexBuffer.StrideInBytes as u32,
-                t.VertexCount,
-                vbias,
-                index_size,
-                ibias,
-                u32::from(t.Transform3x4 != 0),
-                tbias,
-                groups * 64,
-                0,
-                0,
-                0,
-            ];
+            let TriangleDispatch { constants, views: [vb, ib, tf], groups, rows, written } =
+                triangle_dispatch(&t, copies.gpu, g as u32, geometries, first, triangles, pair);
             let output = copies.gpu + range.at;
             let [bind_vb, bind_ib, bind_tf, bind_out] = changed_position_views(&mut previous_views, [vb, ib, tf, output]);
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
@@ -4305,13 +4502,18 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 if bind_out {
                     l.list.SetComputeRootUnorderedAccessView(4, output);
                 }
-                l.list.Dispatch(groups, 1, 1);
+                l.list.Dispatch(groups, rows, 1);
             }
-            first += triangles;
+            first += written;
+            pairs += u64::from(rows - 1);
+            g += rows as usize;
         }
         l.hold(Box::new(range.clone()));
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
+    }
+    if pairs > 0 {
+        PAIRED_COPIES.fetch_add(pairs, Ordering::Relaxed);
     }
 }
 
@@ -4748,21 +4950,26 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
-/// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
+fn paired_triangles() -> String {
+    format!("#define BATCH_COPIES 1\n{TRIANGLES}")
+}
+
+/// A bottom level's copy of its triangles' positions ([`Range`]), one geometry per row,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
 /// format the build takes: the decoded format 16 is R32G32B32_FLOAT), indices at `ibias` into
 /// t1 (2 or 4 bytes; 0: none, the vertices in threes), the Transform3x4 at `tbias` into t2
-/// (when `transform`), into u0 from the range's start. A vertex is decoded as D3D12 reads it:
+/// (when `transform`), into u0 from the range's start. For a pair t2 instead holds the
+/// second index buffer at `tbias`. A vertex is decoded as D3D12 reads it:
 /// UNORM n / (2^b - 1), SNORM max(n / (2^(b-1) - 1), -1), a two-component format's z 0, a
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
 /// geometry's the count, the last's the total); the threads step by `threads`.
 const TRIANGLES: &str = r"
 cbuffer C : register(b0) {
-    uint triangles; uint first; uint geometry; uint geometries;
+    uint base_triangles; uint base_first; uint base_geometry; uint geometries;
     uint format; uint stride; uint vertices; uint vbias;
     uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
+    uint threads; uint next_triangles; uint unused1; uint unused2;
 };
 ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
@@ -4793,7 +5000,14 @@ float3 vertex(uint v) {
     if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
     return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
+uint index_of(uint k, bool second) {
+#ifdef BATCH_COPIES
+    [branch] if (second) {
+        uint a = tbias + index_size * k;
+        uint value = tf.Load(a & ~3u);
+        return index_size == 2u ? (value >> ((a & 2u) * 8u)) & 0xFFFFu : value;
+    }
+#endif
     if (index_size == 0u) return k;
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
@@ -4807,6 +5021,14 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+#ifdef BATCH_COPIES
+    bool second = id.y != 0u;
+#else
+    const bool second = false;
+#endif
+    uint triangles = second ? next_triangles : base_triangles;
+    uint first = base_first + (second ? base_triangles : 0u);
+    uint geometry = base_geometry + (second ? 1u : 0u);
     if (id.x == 0u) {
         if (geometry == 0u) outb.Store(0u, geometries);
         outb.Store(4u + 4u * geometry, first);
@@ -4822,9 +5044,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        float3 p0 = placed(vertex(index_of(3u * t, second)), r0, r1, r2);
+        float3 p1 = placed(vertex(index_of(3u * t + 1u, second)), r0, r1, r2);
+        float3 p2 = placed(vertex(index_of(3u * t + 2u, second)), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -5937,7 +6159,7 @@ mod meshlet_bounds_tests {
 
     #[test]
     fn decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu() {
-        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, TRIANGLES_ROOT, paired_triangles, pass};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -6003,7 +6225,7 @@ mod meshlet_bounds_tests {
         };
 
         let mut fence_val = 0u64;
-        let mut run_pass = |p: &Pass, input: &[u8], constants: &[u32], out_len: usize| -> Vec<u8> {
+        let mut dispatch = |p: &Pass, input: &[u8], constants: &[u32], out_len: usize, srvs: &[u64], rows: u32| {
             let in_size = input.len().max(256) as u64;
             let out_size = out_len.max(256) as u64;
             let upload = make_buf(
@@ -6058,9 +6280,11 @@ mod meshlet_bounds_tests {
                     constants.as_ptr().cast(),
                     0,
                 );
-                list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
-                list.Dispatch(1, 1, 1);
+                for (i, offset) in srvs.iter().enumerate() {
+                    list.SetComputeRootShaderResourceView(1 + i as u32, upload.GetGPUVirtualAddress() + offset);
+                }
+                list.SetComputeRootUnorderedAccessView(1 + srvs.len() as u32, output.GetGPUVirtualAddress());
+                list.Dispatch(1, rows, 1);
                 list.ResourceBarrier(&[crate::host::transition(
                     &output,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -6084,6 +6308,34 @@ mod meshlet_bounds_tests {
                 readback.Unmap(0, None);
                 res
             }
+        };
+        let paired = pass(&host.device, "test paired copies", &paired_triangles(), &TRIANGLES_ROOT)
+            .expect("paired TRIANGLES PSO");
+        let mut input = [0u8; 96];
+        for i in 0..9 {
+            input[4 * i..4 * i + 4].copy_from_slice(&(i as f32).to_le_bytes());
+        }
+        input[64..70].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+        input[82..94].copy_from_slice(&[2, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0]);
+        let mut expected: Vec<_> = [2u32, 0, 1, 3].into_iter().flat_map(u32::to_le_bytes).collect();
+        for v in [0, 1, 2, 2, 1, 0, 1, 2, 0] {
+            expected.extend_from_slice(&input[12 * v..12 * v + 12]);
+        }
+        let t = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            VertexFormat: super::DXGI_FORMAT_R32G32B32_FLOAT,
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0, StrideInBytes: 12 },
+            VertexCount: 3,
+            IndexFormat: super::DXGI_FORMAT_R16_UINT,
+            IndexBuffer: 64,
+            IndexCount: 3,
+            ..Default::default()
+        };
+        let pair = super::triangle_dispatch(&t, 0, 0, 2, 0, 1, Some((2, 82)));
+        assert_eq!(pair.groups, 1);
+        assert_eq!(dispatch(&paired, &input, &pair.constants, expected.len(), &pair.views, pair.rows), expected);
+
+        let mut run_pass = |p: &Pass, input: &[u8], constants: &[u32], out_len: usize| {
+            dispatch(p, input, constants, out_len, &[0], 1)
         };
         let run_decode = |run: &mut dyn FnMut(&Pass, &[u8], &[u32], usize) -> Vec<u8>,
                           ib: &[u8],
@@ -6259,6 +6511,41 @@ mod triangles_shader_tests {
     use super::*;
 
     #[test]
+    fn paired_indices_requires_shared_vertices_and_one_group_per_geometry() {
+        let t = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x1000, StrideInBytes: 12 },
+            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+            VertexCount: 6,
+            IndexFormat: DXGI_FORMAT_R16_UINT,
+            IndexBuffer: 0x2000,
+            IndexCount: 3,
+            ..Default::default()
+        };
+        let next = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexBuffer: 0x3002, IndexCount: 192, ..t };
+        let pair = |count, other| {
+            let d = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: other },
+                ..Default::default()
+            };
+            paired_indices(&t, count, Some(&d))
+        };
+        assert_eq!(pair(1, next), Some((64, 0x3002)));
+        assert_eq!(paired_indices(&t, 1, None), None);
+        assert_eq!(pair(0, next), None);
+        assert_eq!(pair(65, next), None);
+        for change in [
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexCount: 0, ..next },
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexCount: 195, ..next },
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { Transform3x4: 0x4000, ..next },
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { VertexCount: 3, ..next },
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexFormat: DXGI_FORMAT_R32_UINT, ..next },
+        ] {
+            assert_eq!(pair(1, change), None);
+        }
+    }
+
+    #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
@@ -6266,28 +6553,30 @@ mod triangles_shader_tests {
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                TRIANGLES.as_ptr().cast(),
-                TRIANGLES.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        for shader in [TRIANGLES, &paired_triangles()] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: shader source and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    shader.as_ptr().cast(),
+                    shader.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
     }
 
     #[test]

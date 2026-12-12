@@ -4,7 +4,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
-fn enabled(var: &str) -> bool {
+pub(crate) fn enabled(var: &str) -> bool {
     // The other render options remain opt-in. They are independent of slot locking.
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }

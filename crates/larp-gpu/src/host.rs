@@ -14217,6 +14217,11 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        static REPORT_RT: OnceLock<bool> = OnceLock::new();
+        if *REPORT_RT.get_or_init(|| crate::renderopt::enabled("LARP_FRAME_BENCH")) {
+            let (redirected_builds, paired_copies) = crate::rt::build_activity();
+            tracing::info!(redirected_builds, paired_copies, "cumulative ray tracing activity since startup");
+        }
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
