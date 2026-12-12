@@ -27,12 +27,18 @@
 //!   clone of its own pool on the tagging list (graphics queue). It gives a
 //!   frame's clones back to the pool two present markers later, and its pool
 //!   hands them out again assuming everything runs on one queue
-//!   (`sl.chi/generic.cpp`, `ResourcePool::allocate`). So before a frame's
-//!   tags are copied, the graphics queue waits until the present queue has
-//!   finished the previous present, DLSS-G's work for it included
-//!   ([`before_tags`]). That present was made about a frame of the title
-//!   earlier, so the wait is normally already over when it is put on the
-//!   queue (counted in the line below when it is not). Streamline's own
+//!   (`sl.chi/generic.cpp`, `ResourcePool::allocate`): at frame N's tags
+//!   (its PresentStart marker is already set) the clones of frames up to
+//!   N-2 may be written again. So before a frame's tags are copied, the
+//!   graphics queue waits until the present queue has finished the present
+//!   before the previous one (N-2), DLSS-G's work for it included
+//!   ([`before_tags`]). Waiting for the previous present (N-1), as first
+//!   done, held the graphics queue on the RTX 5080 (2026-12-12): with frame
+//!   generation the present queue is paced to the screen and was often
+//!   still on N-1 at N's tags, which gave 65-70 ms hitches. Not covered:
+//!   DLSS-G reading frame N-2's clones again for present N-1 (its plugin's
+//!   source is not public); artefacts in generated frames would show it.
+//!   The line below counts the waits that still go on the queue. Streamline's own
 //!   `DLSSGState::inputsProcessingCompletionFence` is not waited on as
 //!   well: on D3D12 the present queue is blocked until DLSS-G's work has
 //!   run, so the present queue's fence behind a present is at or past it,
@@ -189,11 +195,11 @@ pub(crate) fn before_back_buffer_write(graphics: &ID3D12CommandQueue, index: u32
 }
 
 /// Before a list on `graphics` has Streamline copy a frame's tagged inputs:
-/// the present queue has finished the previous present, and with it
-/// DLSS-G's work on the clones Streamline may now hand out again.
+/// the present queue has finished the present before the previous one, and
+/// with it DLSS-G's work on the clones Streamline may now hand out again.
 pub(crate) fn before_tags(graphics: &ID3D12CommandQueue) {
     let Some(p) = queue() else { return };
-    let value = p.state.lock().unwrap_or_else(|e| e.into_inner()).sent;
+    let value = p.state.lock().unwrap_or_else(|e| e.into_inner()).sent.saturating_sub(1);
     graphics_waits(p, graphics, value, &WAITED_TAGS);
 }
 

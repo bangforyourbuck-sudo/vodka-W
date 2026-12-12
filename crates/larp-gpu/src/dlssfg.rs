@@ -1794,8 +1794,8 @@ fn streamline_frame(
     let stretch = size != window;
     // With a present queue (`crate::presentq`): Streamline's clones of the
     // inputs tagged below may be ones DLSS-G read for an earlier present on
-    // that queue; it has finished the previous present before they are
-    // written again.
+    // that queue; it has finished the present before the previous one
+    // (whose clones Streamline hands out again now) before they are written.
     crate::presentq::before_tags(host.graphics_queue());
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
