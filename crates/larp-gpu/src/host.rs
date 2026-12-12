@@ -10042,6 +10042,28 @@ impl Host {
         Ok(())
     }
 
+    /// [`Host::run_own`] for a list of the layer's that reads the picture
+    /// the title presents and what the title's lists made for it (on
+    /// either host queue), and writes that picture (`crate::dlssnr`).
+    /// Neither is a flight's, so the cross-queue tracking does not see
+    /// them: the graphics queue goes behind every compute flight in the
+    /// air first, and the list is marked as a send of the layer's, so that
+    /// every compute queue submission from here on goes behind it
+    /// ([`Host::graphics_send`], [`Host::sends_signal`]). Under the
+    /// submission lock, as the layer's other sends are.
+    pub(crate) fn run_own_over_picture(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(locking);
+        self.graphics_send(crate::queues::SEND_LAYER_PASSES, |_| false);
+        self.run_own(list, fence, value)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -14742,6 +14764,9 @@ impl Host {
                 }
             }
         }
+        // Neural rendering, where it is on, makes the picture the model's
+        // before anything below reads it (`crate::dlssnr`).
+        crate::dlssnr::present(self, shown, size, format);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);

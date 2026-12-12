@@ -74,6 +74,15 @@ On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Qu
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+### Experimental: DLSS 5 Neural Rendering (RTX 50)
+
+Off by default. NVIDIA has not published a DLSS 5 SDK, so this drives the NGX feature the public headers only list as reserved, with the parameter names community integrations documented. It has been tested on one card so far (RTX 5080, in SDR and HDR10 at every model resolution, with NVIDIA's first model and with its faster October 2026 model). If the driver refuses it, VODKA logs why, turns it off for the run and shows the picture unchanged.
+
+1. Copy NVIDIA's own signed `nvngx_dlssnr.dll` from a game that ships DLSS 5 into the `dlss` folder beside `nvngx_dlss.dll`. VODKA does not download it, and it refuses any copy without a valid signature of NVIDIA Corporation's, so modified or re-signed copies are refused. NGX looks beside `vodka.exe` before the `dlss` folder, so a copy there must be NVIDIA's too. Version 310.9.16 or later is recommended: its default model is NVIDIA's faster October 2026 one, which is what VODKA asks for.
+2. Enable an upscaler (DLSS, FSR or XeSS) and set `neural_rendering = on` in `settings.ini` (or the launcher's Upscaling tab, or `LARP_NR=1`). It can be switched live from the F10 menu, whose status line says whether it is active or why not.
+
+It runs on the finished picture at each present, before frame generation, in SDR and in HDR10 (an HDR10 picture is compressed into the SDR range the model expects, and the model's change is carried back without clipping highlights; scRGB is not supported). `neural_rendering_scale` (`100%`, `75%` or `50%`, also `LARP_NR_SCALE`) sets the resolution the model works at: lower costs less frame time, keeps the picture's own fine detail and carries the model's lighting over, but its finest skin and texture detail less so. `LARP_NR_INTENSITY` (0 to 1, default 1) scales the effect. On an RTX 5080 at 4K the October 2026 model (310.9.16) costs about 7.4 ms per frame at 100%, 4.2 ms at 75% and 2.6 ms at 50% (measured in HDR10); the first model (310.8) cost about 12.4 ms, 7.5 ms and 4 ms, the same in SDR and HDR10. Expect extra VRAM too.
+
 ### PC Setup
 
 The launcher's **PC Setup** page (opened once on first start) checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
