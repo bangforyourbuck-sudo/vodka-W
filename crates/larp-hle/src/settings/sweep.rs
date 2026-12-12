@@ -9,8 +9,8 @@
 //! title's frames: the condition of the settings manager's update is asked
 //! once a frame ([`super::asking`]), and with the card as the limit (the
 //! Reflex sleep holds the frame back for it) a frame's interval is the
-//! card's time for it. An end's cost is its mean frame time against the
-//! mean of the two times the setting stood as before, either side of it,
+//! card's time for it. An end's cost is its median frame time against the
+//! mean of the two medians of the setting as before, either side of it,
 //! so the scene's own drift (the hour of the day moves on) mostly cancels.
 //! `LARP_SETTINGS_SWEEP_ONLY=key,key` sweeps just those settings.
 //!
@@ -128,6 +128,7 @@ struct Step {
 struct Timed {
     frames: usize,
     mean: f64,
+    median: f64,
     p95: f64,
 }
 
@@ -136,8 +137,13 @@ fn timed(intervals: &mut [f64]) -> Timed {
         return Timed::default();
     }
     intervals.sort_by(f64::total_cmp);
-    let p95 = intervals[((intervals.len() as f64 * 0.95).ceil() as usize).clamp(1, intervals.len()) - 1];
-    Timed { frames: intervals.len(), mean: intervals.iter().sum::<f64>() / intervals.len() as f64, p95 }
+    let at = |q: f64| intervals[((intervals.len() as f64 * q).ceil() as usize).clamp(1, intervals.len()) - 1];
+    Timed {
+        frames: intervals.len(),
+        mean: intervals.iter().sum::<f64>() / intervals.len() as f64,
+        median: at(0.5),
+        p95: at(0.95),
+    }
 }
 
 enum Phase {
@@ -311,10 +317,11 @@ fn named(step: Step) -> (String, String) {
 fn log_step(step: Step, t: Timed, at: usize, of: usize) {
     let (key, text) = named(step);
     tracing::info!(
-        "settings sweep: step {}/{} {key}={text}{}: {:.2} ms a frame, 95th {:.2} ms, {} frames",
+        "settings sweep: step {}/{} {key}={text}{}: median {:.2} ms a frame, mean {:.2}, 95th {:.2} ms, {} frames",
         at + 1,
         of,
         if step.reference { " (as before)" } else { "" },
+        t.median,
         t.mean,
         t.p95,
         t.frames
@@ -326,7 +333,10 @@ fn log_step(step: Step, t: Timed, at: usize, of: usize) {
 struct Cost {
     opt: usize,
     pick: Pick,
+    /// Of the medians: a frame that waited for a new pipeline or another
+    /// one-off moves the mean of a short step, not its median.
     delta: f64,
+    delta_mean: f64,
     delta_p95: f64,
 }
 
@@ -347,16 +357,21 @@ fn costs(results: &[(Step, Timed)]) -> Vec<Cost> {
             continue;
         }
         let n = around.len() as f64;
-        let mean = around.iter().map(|t| t.mean).sum::<f64>() / n;
-        let p95 = around.iter().map(|t| t.p95).sum::<f64>() / n;
-        costs.push(Cost { opt: step.opt, pick: step.pick, delta: t.mean - mean, delta_p95: t.p95 - p95 });
+        let of = |f: fn(&Timed) -> f64| around.iter().map(f).sum::<f64>() / n;
+        costs.push(Cost {
+            opt: step.opt,
+            pick: step.pick,
+            delta: t.median - of(|t| t.median),
+            delta_mean: t.mean - of(|t| t.mean),
+            delta_p95: t.p95 - of(|t| t.p95),
+        });
     }
     costs.sort_by(|a, b| a.delta.total_cmp(&b.delta));
     costs
 }
 
 fn report(results: &[(Step, Timed)]) {
-    let refs: Vec<f64> = results.iter().filter(|(s, t)| s.reference && t.frames > 0).map(|(_, t)| t.mean).collect();
+    let refs: Vec<f64> = results.iter().filter(|(s, t)| s.reference && t.frames > 0).map(|(_, t)| t.median).collect();
     let spread = refs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - refs.iter().copied().fold(f64::INFINITY, f64::min);
     let rows: Vec<String> = costs(results)
         .iter()
@@ -367,11 +382,11 @@ fn report(results: &[(Step, Timed)]) {
                 pick: results.iter().find(|(s, _)| s.opt == c.opt && s.reference).and_then(|(s, _)| s.pick),
                 reference: true,
             });
-            format!("{key} {before} -> {text}: {:+.2} ms (95th {:+.2})", c.delta, c.delta_p95)
+            format!("{key} {before} -> {text}: {:+.2} ms (mean {:+.2}, 95th {:+.2})", c.delta, c.delta_mean, c.delta_p95)
         })
         .collect();
     tracing::info!(
-        "settings sweep done: {} steps; the frame as before ranged {:.2} ms over the run (changes under that are noise); each setting's ends against it as before, cheapest first: {}",
+        "settings sweep done: {} steps; the frame's median as before ranged {:.2} ms over the run (changes under that are noise); each setting's ends against it as before (medians), cheapest first: {}",
         results.len(),
         if refs.is_empty() { 0.0 } else { spread },
         rows.join("; ")
@@ -422,7 +437,7 @@ mod tests {
 
     #[test]
     fn costs_are_against_the_references_around_them() {
-        let t = |mean, p95| Timed { frames: 100, mean, p95 };
+        let t = |mean, p95| Timed { frames: 100, mean, median: mean, p95 };
         let s = |pick, reference| Step { opt: 0, pick, reference };
         let results = [
             (s(None, true), t(32.0, 35.0)),
@@ -444,7 +459,7 @@ mod tests {
         let mut v: Vec<f64> = (1..=100).map(f64::from).collect();
         v.reverse();
         let t = timed(&mut v);
-        assert_eq!((t.frames, t.p95), (100, 95.0));
+        assert_eq!((t.frames, t.median, t.p95), (100, 50.0, 95.0));
         assert!((t.mean - 50.5).abs() < 1e-9);
         assert_eq!(timed(&mut []), Timed::default());
     }
