@@ -11,6 +11,10 @@
 //! opt-in until an A/B on VODKA shows it helps: the shaders the driver would
 //! have improved stay as first compiled, so the GPU time a frame can rise
 //! while the processor's falls (check both in the frame line).
+//!
+//! Windows allows `DISABLE_BACKGROUND_WORK` only with Developer Mode on (the
+//! DirectX spec's BackgroundProcessing page: restricted so that games do not
+//! ship with it set); without it the call fails and nothing changes.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
@@ -45,10 +49,17 @@ pub(crate) fn at_device(device: &ID3D12Device) {
             None,
         )
     };
-    tracing::info!(
-        ok = set.is_ok(),
-        "the runtime's background shader work is switched off (LARP_D3D12_BACKGROUND=0)"
-    );
+    match set {
+        Ok(()) => tracing::info!("the runtime's background shader work is switched off (LARP_D3D12_BACKGROUND=0)"),
+        // The DirectX spec (BackgroundProcessing) restricts DISABLE_BACKGROUND_WORK
+        // to systems with Windows Developer Mode on; elsewhere the call fails
+        // (seen on an RTX 5080, Windows 11 26H2, Developer Mode off).
+        Err(error) => tracing::warn!(
+            %error,
+            "LARP_D3D12_BACKGROUND=0: the runtime refused to switch its background shader work off, so it runs as \
+             usual; Windows allows this only with Developer Mode on (Settings > System > For developers)"
+        ),
+    }
 }
 
 #[cfg(test)]
