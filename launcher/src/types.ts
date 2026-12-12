@@ -56,10 +56,6 @@ export interface LaunchOptions {
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
-  smoothBackgroundOff: boolean
-  smoothCacheQuiet: boolean
-  smoothHeapDirect: boolean
-  smoothObjectDirect: boolean
   weatherFix: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
