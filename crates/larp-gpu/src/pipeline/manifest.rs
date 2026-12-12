@@ -129,6 +129,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    // Smoothness test switches: when the driver works on shaders, never what a pipeline is.
+    "LARP_D3D12_BACKGROUND",
+    "LARP_DRIVER_CACHE_QUIET",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
