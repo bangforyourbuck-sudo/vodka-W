@@ -14705,6 +14705,8 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
+            // And no present on the present queue still runs (`crate::presentq`).
+            crate::presentq::drain();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14760,6 +14762,9 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // With a present queue (`crate::presentq`): the buffer's last
+            // present has run there before the copy below writes it.
+            crate::presentq::before_back_buffer_write(&self.queues[crate::queues::GRAPHICS], index);
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -14886,6 +14891,13 @@ impl Host {
                     0
                 }
             };
+            // With a present queue: the present waits there for the copy
+            // (behind the graphics fence's value signalled last, which is
+            // at or behind the copy's own).
+            if crate::presentq::active() {
+                let behind_copy = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                crate::presentq::after_back_buffer_write(&self.fences[crate::queues::GRAPHICS], behind_copy);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -14904,6 +14916,7 @@ impl Host {
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
+                crate::presentq::after_present(index);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -14918,6 +14931,11 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// The graphics queue, for a wait put on it from outside (`crate::presentq`).
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
     }
 
     /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).
@@ -15001,8 +15019,11 @@ impl Host {
             {
                 intel
             } else {
+                // The graphics queue, or with `LARP_PRESENT_QUEUE_SL` under
+                // Streamline a queue of its own (`crate::presentq`).
+                let presents_on = crate::presentq::for_swap_chain(&self.device, &self.queues[crate::queues::GRAPHICS]);
                 factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .CreateSwapChainForHwnd(&presents_on, hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);

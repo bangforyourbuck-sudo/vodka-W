@@ -1084,11 +1084,13 @@ impl Presenting {
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
-        let back = unsafe {
-            let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<ID3D12Resource>(index)
-        };
+        let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() };
+        // SAFETY: our swap chain.
+        let back = unsafe { self.swap_chain.GetBuffer::<ID3D12Resource>(index) };
         let Ok(back) = back else { return };
+        // With a present queue (`crate::presentq`): the buffer's last present
+        // has run there before our list writes it.
+        crate::presentq::before_back_buffer_write(host.graphics_queue(), index);
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1132,15 +1134,18 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            // With a present queue: the present waits there for our list.
+            crate::presentq::after_back_buffer_write(&self.fence, self.sent);
+            self.present(index);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, index: u32) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        crate::presentq::after_present(index);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1787,6 +1792,11 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    // With a present queue (`crate::presentq`): Streamline's clones of the
+    // inputs tagged below may be ones DLSS-G read for an earlier present on
+    // that queue; it has finished the previous present before they are
+    // written again.
+    crate::presentq::before_tags(host.graphics_queue());
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
