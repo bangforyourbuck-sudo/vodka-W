@@ -440,14 +440,13 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// The name of the pipeline [`pipeline`] was last asked for on this
-    /// thread ([`take_last_name`]).
+    /// The last graphics or mesh pipeline name for the warm manifest
+    /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The name of the pipeline [`pipeline`] was last asked for on this
-/// thread, made, loaded or passed over, taken (so `None` until it is asked
-/// for another): what `super::manifest` keeps against a title pipeline's key.
+/// Takes the graphics or mesh pipeline name recorded for the warm manifest
+/// on this thread, whether made, loaded or passed over.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
@@ -477,8 +476,12 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Checks the cache during warming, before building the host description.
-pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+/// Record the name once for the manifest and check the cache when warming.
+/// A compute pipeline always needs its host object and never uses the manifest.
+fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    if kind == "compute" {
+        return false;
+    }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
@@ -630,8 +633,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if kind != "compute" && pass_over_if_on_disk(name) {
+    if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -1166,6 +1168,16 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_graphics_and_mesh_record_warm_manifest_names() {
+        let _ = take_last_name();
+        for kind in ["graphics", "mesh", "compute"] {
+            let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name"));
+            assert!(!skipped && !passed);
+            assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
+        }
+    }
 
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
