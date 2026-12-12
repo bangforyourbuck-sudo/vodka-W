@@ -469,6 +469,25 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     work
 }
 
+/// Whether a submission of `runs` will copy a texture the title's CPU reads
+/// into its read-back buffer ([`written`]), without taking the copies
+/// [`written`] hands out. A call that will is not split by
+/// `crate::host::sendprep`: the title's read must find the copy landed, and
+/// a split sends the groups ahead of the fence that lands them (#912).
+pub(crate) fn will_copy(runs: &[&HostList]) -> bool {
+    let kepts = kept();
+    // A copy owed since before this submission goes behind it too.
+    if !kepts.first.is_empty() {
+        return true;
+    }
+    if kepts.by_resource.is_empty() {
+        return false;
+    }
+    runs.iter().any(|run| {
+        run.wrote().into_iter().any(|(resource, _)| kepts.by_resource.contains_key(&resource))
+    })
+}
+
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
