@@ -1845,6 +1845,29 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        // larp #3600: native SM 6.2 half for f16 adds and products, opt-in
+        // (`LARP_FP16_FULL=1`) on hardware that reports native 16-bit shader ops.
+        let software_adapter = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0);
+        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native_fp16 = !software_adapter
+            && device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut options4).cast(),
+                    std::mem::size_of_val(&options4) as u32,
+                )
+                .is_ok()
+            && options4.Native16BitShaderOpsSupported.as_bool();
+        larp_shader::emit::set_host_native_fp16(native_fp16);
+        tracing::info!(
+            supported = native_fp16,
+            enabled = larp_shader::emit::native_fp16_enabled(),
+            software = software_adapter,
+            "host device: native 16-bit shader ops (LARP_FP16_FULL)"
+        );
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
@@ -2073,6 +2096,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// How often the list recorded something that may write memory on the card
+    /// ([`HostList::card_writes`]).
+    card_writes: std::sync::atomic::AtomicU64,
     /// Bumped whenever a GPU command on this list may write or synchronize
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
@@ -6977,6 +7003,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                card_writes: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
@@ -12188,13 +12215,26 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
+        self.card_constants_padded(shadow, address, len, len)
+    }
+
+    /// [`Self::card_constants_at`], with zeros after the `len` bytes to `end`
+    /// (at most the 64 KiB of `crate::shadow::zeros`).
+    pub(crate) fn card_constants_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let room = end.max(len).next_multiple_of(256);
+        let zeros = if end > len { Some(&crate::shadow::zeros_buffer()?.0) } else { None };
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
@@ -12233,6 +12273,9 @@ impl HostList {
                 ..Default::default()
             }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            if let Some(zeros) = zeros {
+                self.list.CopyBufferRegion(buffer, at + len, zeros, 0, (end - len).min(0x1_0000));
+            }
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -12794,6 +12837,19 @@ impl HostList {
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+    }
+
+    /// How often the list recorded something that may write memory on the card:
+    /// the shader writes and storing draws counted here, and every command that
+    /// moves [`Self::indirect_epoch`] (barriers, dispatches, copies, clears,
+    /// foreign passes). Both only grow until the list is reset (a fresh id).
+    pub(crate) fn card_writes(&self) -> u64 {
+        self.card_writes.load(Ordering::Relaxed).wrapping_add(self.indirect_epoch.load(Ordering::Relaxed))
+    }
+
+    /// Counts one ([`Self::card_writes`]).
+    pub(crate) fn note_card_write(&self) {
+        self.card_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of

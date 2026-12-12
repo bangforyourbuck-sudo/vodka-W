@@ -2652,6 +2652,7 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        list.note_card_write();
         self.place.wrote();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
@@ -4829,6 +4830,11 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
+    zeros_buffer().map(|z| z.1)
+}
+
+/// The buffer of [`zeros`] (64 KiB) and its GPU address.
+pub(crate) fn zeros_buffer() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
@@ -4840,7 +4846,6 @@ pub(crate) fn zeros() -> Option<u64> {
             Some((buffer, gpu))
         })
         .as_ref()
-        .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
