@@ -246,12 +246,13 @@ fn parse_limit(value: Option<&str>) -> u32 {
 }
 
 /// `LARP_REFLEX_FPS=<frames a second>` (opt-in; unset: no limit): the
-/// driver's sleep before a game tick also keeps the ticks at least this
-/// interval apart (`sl::ReflexOptions::frameLimitUs`, NVAPI's
-/// `minimumIntervalUs`), so the title's frames come at an even pace
-/// where the card would otherwise finish each a little sooner or later
-/// than the last. The limit is on the title's frames: with frame
-/// generation 2x, 30 is 60 pictures a second.
+/// driver's sleep before a game tick also holds the frame rate to this
+/// (`sl::ReflexOptions::frameLimitUs`, NVAPI's `minimumIntervalUs`), so
+/// frames come at an even pace where the card would otherwise finish each
+/// a little sooner or later than the last. The rate counts the pictures
+/// shown: through Streamline with frame generation the limit is on the
+/// presented frames, generated ones included, so at frame generation 2x
+/// `60` holds the title to 30 frames a second (measured: `30` gave 15).
 pub(crate) fn frame_limit_us() -> u32 {
     static LIMIT: OnceLock<u32> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -264,7 +265,7 @@ pub(crate) fn frame_limit_us() -> u32 {
             }
             (Some(_), us) => {
                 tracing::info!(
-                    "Reflex: frame limit (LARP_REFLEX_FPS): the driver's sleep keeps the title's frames at least {us} us apart"
+                    "Reflex: frame limit (LARP_REFLEX_FPS): the driver's sleep keeps the frames shown at least {us} us apart"
                 );
             }
         }
