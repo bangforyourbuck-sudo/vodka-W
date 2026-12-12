@@ -13,8 +13,9 @@
 //! the picture as the title made it.
 //!
 //! The model is NVIDIA's `nvngx_dlssnr.dll`, which the layer neither ships
-//! nor downloads. NGX looks for it beside the program, then in its model
-//! folder (`LARP_DLSS_PATH`); it is used only if every copy there has a
+//! nor downloads. NGX looks for it beside the program, then in each folder
+//! `crate::dlss` hands it (the model folder, `LARP_DLSS_PATH`, and any
+//! Reflex 2 latewarp folder); it is used only if every copy there has a
 //! valid Authenticode signature made with NVIDIA Corporation's certificate.
 //! A modified model (the builds that open it to cards NVIDIA does not offer
 //! it on) has none and is refused, as is one signed by anyone else; the
@@ -272,12 +273,15 @@ impl Tuning {
 /// Whose certificate the model's file must be signed with.
 const SIGNER: &str = "NVIDIA Corporation";
 
-/// The folders NGX may load the model from, in the order it looks in them
-/// (`crate::dlss`: the program's own, then the model folder), each once.
-fn search_folders(program: Option<PathBuf>, model: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut folders = Vec::new();
-    for folder in program.into_iter().chain(model) {
-        if !folders.contains(&folder) {
+/// The folders NGX may load the model from, in the order it looks in them:
+/// the program's own, then those `crate::dlss` hands it
+/// ([`crate::dlss::search_folders`]), each once (Windows paths, so letter
+/// case does not tell two apart).
+fn search_folders(program: Option<PathBuf>, ngx: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for folder in program.into_iter().chain(ngx) {
+        let same = |f: &PathBuf| f.as_os_str().eq_ignore_ascii_case(folder.as_os_str());
+        if !folders.iter().any(same) {
             folders.push(folder);
         }
     }
@@ -292,7 +296,7 @@ fn runtime() -> &'static Result<PathBuf, String> {
     RUNTIME_AT.get_or_init(|| {
         let folders = search_folders(
             std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)),
-            crate::dlss::model_folder().map(PathBuf::from),
+            crate::dlss::search_folders().iter().map(PathBuf::from),
         );
         let copies: Vec<PathBuf> =
             folders.iter().map(|f| f.join(RUNTIME)).filter(|p| p.is_file()).collect();
@@ -1605,16 +1609,17 @@ mod tests {
     fn the_model_is_looked_for_beside_the_program_first_and_in_each_folder_once() {
         let program = PathBuf::from(r"C:\game");
         let model = PathBuf::from(r"C:\game\dlss");
+        let latewarp = PathBuf::from(r"C:\ProgramData\NVIDIA\NGX\models\latewarp\1");
         assert_eq!(
-            search_folders(Some(program.clone()), Some(model.clone())),
+            search_folders(Some(program.clone()), [model.clone(), latewarp.clone()]),
+            [program.clone(), model.clone(), latewarp.clone()]
+        );
+        assert_eq!(
+            search_folders(Some(program.clone()), [PathBuf::from(r"c:\GAME"), model.clone()]),
             [program.clone(), model.clone()]
         );
-        assert_eq!(
-            search_folders(Some(program.clone()), Some(program.clone())),
-            [program]
-        );
-        assert_eq!(search_folders(None, Some(model.clone())), [model]);
-        assert!(search_folders(None, None).is_empty());
+        assert_eq!(search_folders(None, [model.clone()]), [model]);
+        assert!(search_folders(None, []).is_empty());
     }
 
     #[test]

@@ -780,15 +780,16 @@ pub(crate) struct NrInputs {
 }
 
 /// The inputs of the last frame submitted, for neural rendering, which
-/// runs at the present before any generator: left where they are, for the
-/// generator that takes them at the same present, and taken where none
-/// will (so a reset no present took is not counted twice). Our copies
-/// rest in [`INPUT_REST`] between lists.
+/// runs at the present before any generator or Frame Warp: left where they
+/// are, for the generator or warp that takes them at the same present, and
+/// taken where none will (so a reset no present took is not counted
+/// twice). Our copies rest in [`INPUT_REST`] between lists.
 pub(crate) fn peek_for_nr() -> Option<NrInputs> {
     let mut submitted = held(&SUBMITTED);
     let taken_later = crate::xefg::presents()
         || wanted().1 != 0
-        || generated_each() != 0;
+        || generated_each() != 0
+        || crate::framewarp::active();
     let kept;
     let i = if taken_later {
         submitted.as_ref()?

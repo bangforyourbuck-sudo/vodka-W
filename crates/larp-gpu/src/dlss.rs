@@ -611,6 +611,32 @@ pub(crate) fn model_folder() -> Option<String> {
     std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty())
 }
 
+/// Every folder [`prepare`] hands NGX to look for models in after the
+/// program's own, in its order, each once: the model folder, then any
+/// Reflex 2 latewarp folder. Read once, so whoever checks what NGX may
+/// load (`crate::dlssnr`) sees the same list NGX was given.
+pub(crate) fn search_folders() -> &'static [String] {
+    static FOLDERS: OnceLock<Vec<String>> = OnceLock::new();
+    FOLDERS.get_or_init(|| {
+        let mut folders: Vec<String> = Vec::new();
+        for extra in [
+            model_folder(),
+            std::env::var("LARP_LATEWARP_PATH").ok(),
+            std::env::var("LARP_STREAMLINE_DIR").ok(),
+            crate::framewarp::latewarp_search_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let t = extra.trim();
+            if !t.is_empty() && !folders.iter().any(|d| d.eq_ignore_ascii_case(t)) {
+                folders.push(t.to_owned());
+            }
+        }
+        folders
+    })
+}
+
 pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
 }
@@ -812,23 +838,7 @@ pub fn prepare() -> Result<String, String> {
     };
     // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
     let model = model_folder();
-    let mut search_dirs: Vec<String> = Vec::new();
-    if let Some(ref p) = model {
-        search_dirs.push(p.clone());
-    }
-    for extra in [
-        std::env::var("LARP_LATEWARP_PATH").ok(),
-        std::env::var("LARP_STREAMLINE_DIR").ok(),
-        crate::framewarp::latewarp_search_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let t = extra.trim();
-        if !t.is_empty() && !search_dirs.iter().any(|d| d.eq_ignore_ascii_case(t)) {
-            search_dirs.push(t.to_owned());
-        }
-    }
+    let search_dirs = search_folders();
     // Kept for the run: NGX may look in these folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
         search_dirs
