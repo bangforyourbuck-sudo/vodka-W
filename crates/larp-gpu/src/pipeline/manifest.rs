@@ -92,6 +92,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
     "LARP_SUBMIT_AHEAD",
+    // How a title submission is split into groups: submission only.
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_SEND_AS_PREPARED_PARTS",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
@@ -717,7 +721,8 @@ mod tests {
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE",
+            "LARP_ASYNC_COMPUTE", "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+            "LARP_SEND_AS_PREPARED_PARTS",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
