@@ -817,7 +817,7 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us: crate::reflex::frame_limit_us(),
         use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,

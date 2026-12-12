@@ -235,6 +235,43 @@ pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
+/// The frame interval `LARP_REFLEX_FPS` asks for, in microseconds (0: no
+/// limit): a whole or decimal number of the title's frames a second, 10 to
+/// 240.
+fn parse_limit(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|fps| (10.0..=240.0).contains(fps))
+        .map_or(0, |fps| (1e6 / fps).round() as u32)
+}
+
+/// `LARP_REFLEX_FPS=<frames a second>` (opt-in; unset: no limit): the
+/// driver's sleep before a game tick also keeps the ticks at least this
+/// interval apart (`sl::ReflexOptions::frameLimitUs`, NVAPI's
+/// `minimumIntervalUs`), so the title's frames come at an even pace
+/// where the card would otherwise finish each a little sooner or later
+/// than the last. The limit is on the title's frames: with frame
+/// generation 2x, 30 is 60 pictures a second.
+pub(crate) fn frame_limit_us() -> u32 {
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let asked = std::env::var("LARP_REFLEX_FPS").ok();
+        let limit = parse_limit(asked.as_deref());
+        match (&asked, limit) {
+            (None, _) => {}
+            (Some(asked), 0) => {
+                tracing::warn!("Reflex: LARP_REFLEX_FPS={asked} is not a frame rate from 10 to 240; no frame limit");
+            }
+            (Some(_), us) => {
+                tracing::info!(
+                    "Reflex: frame limit (LARP_REFLEX_FPS): the driver's sleep keeps the title's frames at least {us} us apart"
+                );
+            }
+        }
+        limit
+    })
+}
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
@@ -276,7 +313,7 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
+                minimum_interval_us: frame_limit_us(),
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],
@@ -559,4 +596,22 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_limit;
+
+    #[test]
+    fn the_frame_limit_is_opt_in_and_in_microseconds() {
+        assert_eq!(parse_limit(None), 0);
+        assert_eq!(parse_limit(Some("")), 0);
+        assert_eq!(parse_limit(Some("0")), 0);
+        assert_eq!(parse_limit(Some("5")), 0);
+        assert_eq!(parse_limit(Some("1000")), 0);
+        assert_eq!(parse_limit(Some("fast")), 0);
+        assert_eq!(parse_limit(Some("30")), 33_333);
+        assert_eq!(parse_limit(Some(" 29.5 ")), 33_898);
+        assert_eq!(parse_limit(Some("60")), 16_667);
+    }
 }
