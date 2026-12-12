@@ -386,6 +386,18 @@ impl Ahead {
     }
 }
 
+/// A queue told to wait (`wait_now`) publishes the waiting count like the
+/// other paths, so the held work is released as soon as the fence is
+/// reached rather than at a later submission (VODKA #641). On by default;
+/// `LARP_QUEUE_WAIT_FIX=0` restores v0.6.3's behaviour, so that one exe can
+/// A/B it.
+fn wait_fix() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_QUEUE_WAIT_FIX").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
 fn register_waiting(this: This) {
     let mut waiting = lock(&WAITING);
     if !waiting.contains(&(this as usize)) {
@@ -966,7 +978,17 @@ fn wait_now(this: This, fence: This, value: u64) {
                     "queues: a queue waits for a fence not reached yet"
                 );
             }
-            register_waiting(this);
+            if wait_fix() {
+                register_waiting(this);
+            } else {
+                // v0.6.3: listed without publishing `WAITING_LEN`, so
+                // `release_held` may skip the queue until another path
+                // publishes the count (`LARP_QUEUE_WAIT_FIX=0`).
+                let mut waiting = lock(&WAITING);
+                if !waiting.contains(&(this as usize)) {
+                    waiting.push(this as usize);
+                }
+            }
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
