@@ -12,7 +12,8 @@
 //! card's time for it. An end's cost is its median frame time against the
 //! mean of the two medians of the setting as before, either side of it,
 //! so the scene's own drift (the hour of the day moves on) mostly cancels.
-//! `LARP_SETTINGS_SWEEP_ONLY=key,key` sweeps just those settings.
+//! `LARP_SETTINGS_SWEEP_ONLY=key,key` sweeps just those settings, through
+//! every one of their choices rather than the two ends.
 //!
 //! The changes go the way the menu's do but are not written to the
 //! settings file, and every setting is put back before the next one; the
@@ -179,15 +180,16 @@ fn sweeps(o: &Opt, live: bool, only: Option<&[String]>) -> bool {
 }
 
 /// The steps for the options as they stand: per option, its first choice
-/// and its last where it is not there already, each followed by the
-/// option as before.
-fn plan(opts: &[(Pick, usize)]) -> Vec<Step> {
+/// and its last (`every`: each of its choices) where it is not there
+/// already, each followed by the option as before.
+fn plan(opts: &[(Pick, usize)], every: bool) -> Vec<Step> {
     let mut steps = Vec::new();
     for (opt, &(running, choices)) in opts.iter().enumerate() {
         if choices < 2 {
             continue;
         }
-        for end in [0, choices - 1] {
+        let picks: Vec<usize> = if every { (0..choices).collect() } else { vec![0, choices - 1] };
+        for end in picks {
             if running != Some(end) {
                 steps.push(Step { opt, pick: Some(end), reference: false });
                 steps.push(Step { opt, pick: running, reference: true });
@@ -281,7 +283,7 @@ fn start(asked: &Asked, now: Instant) -> Phase {
     let live = s.live && s.manager.is_some();
     let picked: Vec<usize> = (0..s.opts.len()).filter(|&o| sweeps(&s.opts[o], live, asked.only.as_deref())).collect();
     let ends: Vec<(Pick, usize)> = picked.iter().map(|&o| (s.opts[o].running, s.opts[o].def.choices.len())).collect();
-    let mut steps: Vec<Step> = plan(&ends).into_iter().map(|st| Step { opt: picked[st.opt], ..st }).collect();
+    let mut steps: Vec<Step> = plan(&ends, asked.only.is_some()).into_iter().map(|st| Step { opt: picked[st.opt], ..st }).collect();
     // A reference step first: the run as it stands.
     if let Some(&first) = steps.first() {
         steps.insert(0, Step { opt: first.opt, pick: s.opts[first.opt].running, reference: true });
@@ -416,7 +418,7 @@ mod tests {
     #[test]
     fn each_end_is_measured_between_two_references() {
         // At the title's value, in the middle, at the first end.
-        let steps = plan(&[(None, 3), (Some(1), 4), (Some(0), 2), (Some(0), 1)]);
+        let steps = plan(&[(None, 3), (Some(1), 4), (Some(0), 2), (Some(0), 1)], false);
         let at = |opt, pick, reference| Step { opt, pick, reference };
         assert_eq!(
             steps,
@@ -432,6 +434,15 @@ mod tests {
                 at(2, Some(1), false),
                 at(2, Some(0), true),
             ]
+        );
+    }
+
+    #[test]
+    fn a_focused_sweep_takes_every_choice() {
+        let at = |pick, reference| Step { opt: 0, pick: Some(pick), reference };
+        assert_eq!(
+            plan(&[(Some(1), 3)], true),
+            vec![at(0, false), at(1, true), at(2, false), at(1, true)]
         );
     }
 
