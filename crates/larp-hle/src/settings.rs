@@ -24,6 +24,7 @@
 
 mod file;
 mod menu;
+mod sweep;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1085,6 +1086,8 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    // `LARP_SETTINGS_SWEEP`: its changes are queued here, for this frame.
+    sweep::frame();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
